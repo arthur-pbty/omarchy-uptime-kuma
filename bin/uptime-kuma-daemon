@@ -1,0 +1,1432 @@
+#!/usr/bin/env python3
+"""Uptime Kuma for Omarchy: one long-running helper per session.
+
+The bar widget starts this once and talks to it over stdin/stdout with one
+JSON object per line. It keeps a single WebSocket to Uptime Kuma, the same
+Socket.IO interface its own web page uses, so every change arrives at once.
+
+  in:  {"id": 7, "cmd": "pause", "monitor": 3}
+  out: {"type": "reply", "id": 7, "ok": true, "data": {...}}
+       {"type": "session", ...}    sign-in and connection state
+       {"type": "snapshot", ...}   every monitor
+       {"type": "monitors", ...}   only the ones that changed
+       {"type": "alert", ...}      something worth a notification (one bar only)
+
+Secrets: the password is sent once to Uptime Kuma and never stored. The
+session token it answers with lives in the desktop keyring (secret-tool),
+passed on stdin only. Monitor settings that can hold credentials (headers,
+bodies, basic auth, connection strings) are dropped as they arrive.
+
+Only the Python standard library is used.
+"""
+
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+APP = "omarchy-uptime-kuma"
+SECRET_SERVICE = APP
+
+HOME = os.path.expanduser("~")
+CONFIG_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                           "omarchy", "uptime-kuma", "config.json")
+STATE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                          APP, "state.json")
+
+MAX_MESSAGE = 32 * 1024 * 1024   # one WebSocket message
+MAX_MONITORS = 1000
+MAX_BEATS = 100                  # kept per monitor, what Uptime Kuma itself sends
+SHOWN_BEATS = 40                 # sent to the bar
+MAX_STR = 300
+CONNECT_TIMEOUT = 10
+CALL_TIMEOUT = 15
+SILENCE = 70                     # Uptime Kuma pings every 25 s
+MAX_PENDING = 16
+MAINTENANCE_MARK = "Started from the Omarchy bar"
+CERT_STEPS = (30, 14, 7, 3, 1, 0)
+
+DOWN, UP, PENDING, MAINTENANCE = 0, 1, 2, 3
+
+
+def log(*parts):
+    print("uptime-kuma:", *parts, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ output
+
+# Every screen's bar builds its own copy of the widget, and each starts this
+# helper. The first one to take the lock serves them all: its own stdio is
+# one client, the others connect to its control socket.
+
+def encode(obj):
+    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "replace")
+
+
+class StdioClient:
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        data = encode(obj)
+        with self.lock:
+            try:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            except (BrokenPipeError, ValueError):
+                os._exit(0)
+
+
+class SocketClient:
+    def __init__(self, conn):
+        self.conn = conn
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        data = encode(obj)
+        with self.lock:
+            try:
+                self.conn.sendall(data)
+            except OSError:
+                HUB.drop(self)
+
+
+class Hub:
+    def __init__(self):
+        self.clients = []
+        self.lock = threading.Lock()
+
+    def add(self, c):
+        with self.lock:
+            self.clients.append(c)
+
+    def drop(self, c):
+        with self.lock:
+            if c in self.clients:
+                self.clients.remove(c)
+        if isinstance(c, SocketClient):
+            try:
+                c.conn.close()
+            except OSError:
+                pass
+
+    def broadcast(self, obj):
+        with self.lock:
+            clients = list(self.clients)
+        for c in clients:
+            c.send(obj)
+
+    def first(self, obj):
+        """To one bar only, so two screens do not mean two notifications."""
+        with self.lock:
+            c = self.clients[0] if self.clients else None
+        if c:
+            c.send(obj)
+
+
+HUB = Hub()
+
+
+def emit(obj):
+    HUB.broadcast(obj)
+
+
+class ApiError(Exception):
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+# ------------------------------------------------------------------ helpers
+
+def s(value, limit=MAX_STR):
+    """Bounded plain string."""
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    return str(value).replace("\x00", "")[:limit]
+
+
+def num(value, default=0, lo=0, hi=10 ** 9):
+    try:
+        n = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if n != n:
+        return default
+    return max(lo, min(hi, n))
+
+
+def monitor_id(value):
+    """A positive integer, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and re.match(r"^[0-9]{1,9}$", value):
+        value = int(value)
+    if isinstance(value, int) and 0 < value < 10 ** 9:
+        return value
+    return None
+
+
+def parse_time(text):
+    """Uptime Kuma sends UTC without saying so. Returns Unix seconds or 0."""
+    t = s(text, 40).replace("T", " ").rstrip("Z")
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return int(datetime.strptime(t, fmt).replace(tzinfo=timezone.utc).timestamp())
+        except (ValueError, OverflowError):
+            pass
+    return 0
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def write_private(path, data):
+    private_dir(os.path.dirname(path))
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def read_json(path, limit=1024 * 1024):
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return {}
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def local_host(host):
+    """Is this a machine on the user's own network, where plain http is usual?"""
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        pass
+    host = host.lower().rstrip(".")
+    return "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".localhost", ".home.arpa"))
+
+
+def normalize_url(url):
+    url = s(url, 500).strip()
+    if not url or re.search(r"[\s\\\x00-\x1f\x7f]", url):
+        raise ApiError("badUrl")
+    if "://" not in url:
+        url = "https://" + url
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise ApiError("badUrl")
+    if parts.scheme not in ("http", "https") or not host or not re.match(r"^[A-Za-z0-9._:%-]+$", host):
+        raise ApiError("badUrl")
+    if parts.username is not None or parts.password is not None or parts.query:
+        raise ApiError("badUrl")
+    if parts.scheme == "http" and not local_host(host):
+        # The password and the token would cross the Internet in clear.
+        raise ApiError("plainHttp")
+    netloc = "[%s]" % host if ":" in host else host
+    if port:
+        netloc += ":%d" % port
+    # People paste the address of the page they are on.
+    path = re.sub(r"/(dashboard|manage-status-page|maintenance|settings|status|list|add)(/.*)?$", "", parts.path).rstrip("/")
+    return "%s://%s%s" % (parts.scheme, netloc, path)
+
+
+def web_link(url):
+    """A monitor's address, only when it is safe to hand to a browser."""
+    url = s(url, 1000)
+    if not re.match(r"^https?://[\x21-\x7e]+$", url, re.I) or "\\" in url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if not parts.hostname or parts.username is not None or parts.password is not None:
+            return ""
+    except ValueError:
+        return ""
+    return url
+
+
+# ------------------------------------------------------------------ keyring
+
+def secret_tool(args, data=None):
+    if not shutil.which("secret-tool"):
+        raise ApiError("noKeyring")
+    try:
+        return subprocess.run(["secret-tool"] + args, input=data, capture_output=True, timeout=30,
+                              **({} if data is not None else {"stdin": subprocess.DEVNULL}))
+    except subprocess.TimeoutExpired:
+        raise ApiError("noKeyring")
+
+
+def keyring_lookup(server, user):
+    out = secret_tool(["lookup", "service", SECRET_SERVICE, "server", server, "username", user])
+    return out.stdout.decode("utf-8", "replace").strip() if out.returncode == 0 else ""
+
+
+def keyring_store(server, user, token):
+    out = secret_tool(["store", "--label=Uptime Kuma session (%s@%s)" % (user, server),
+                       "service", SECRET_SERVICE, "server", server, "username", user], token.encode("utf-8"))
+    if out.returncode != 0:
+        raise ApiError("noKeyring")
+
+
+def keyring_clear(server, user):
+    secret_tool(["clear", "service", SECRET_SERVICE, "server", server, "username", user])
+
+
+# ------------------------------------------------------------------ websocket
+
+class Link:
+    """One Socket.IO session over one WebSocket."""
+
+    def __init__(self, server, on_event, on_close):
+        self.server = server
+        self.on_event = on_event
+        self.on_close = on_close
+        self.sock = None
+        self.buf = b""
+        self.send_lock = threading.Lock()
+        self.calls = {}
+        self.calls_lock = threading.Lock()
+        self.next_call = 0
+        self.joined = threading.Event()
+        self.closed = False
+        self.auto_login = threading.Event()
+        self.greeted = threading.Event()
+
+    def connect(self):
+        parts = urllib.parse.urlsplit(self.server)
+        tls = parts.scheme == "https"
+        host, port = parts.hostname, parts.port or (443 if tls else 80)
+        try:
+            sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
+            self.sock = sock
+            if tls:
+                self.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            self.sock.settimeout(CONNECT_TIMEOUT)
+            key = base64.b64encode(secrets.token_bytes(16)).decode()
+            self.sock.sendall((
+                "GET %s/socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: %s\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\nUser-Agent: %s\r\n"
+                "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                % (urllib.parse.quote(parts.path), parts.netloc, APP, key)).encode("ascii"))
+            deadline = time.monotonic() + CONNECT_TIMEOUT
+            head = b""
+            while b"\r\n\r\n" not in head:
+                if len(head) > 16384 or time.monotonic() > deadline:
+                    raise ApiError("notKuma")
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise ApiError("notKuma")
+                head += chunk
+        except ssl.SSLError:
+            self.close()
+            raise ApiError("tls")
+        except (OSError, UnicodeError):
+            self.close()
+            raise ApiError("unreachable")
+        except ApiError:
+            self.close()
+            raise
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        status = lines[0].split(" ")[1] if lines[0].count(" ") else ""
+        headers = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:])}
+        want = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        if status != "101" or headers.get("sec-websocket-accept") != want:
+            self.close()
+            # A proxy answering for a server that is off is not a wrong address.
+            raise ApiError("unreachable" if status in ("502", "503", "504") else "notKuma")
+        self.sock.settimeout(SILENCE)
+        threading.Thread(target=self.reader, daemon=True).start()
+        if not self.joined.wait(CONNECT_TIMEOUT) or self.closed:
+            self.close()
+            raise ApiError("notKuma")
+        # Uptime Kuma drops anything sent before it has finished greeting us.
+        if not self.greeted.wait(CONNECT_TIMEOUT) or self.closed:
+            self.close()
+            raise ApiError("notKuma")
+
+    def recv_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(65536, min(n - len(self.buf), 1 << 20)))
+            if not chunk:
+                raise OSError("closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send_frame(self, opcode, payload):
+        n = len(payload)
+        if n < 126:
+            head = struct.pack("!BB", 0x80 | opcode, 0x80 | n)
+        elif n < 65536:
+            head = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, n)
+        else:
+            head = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, n)
+        mask = secrets.token_bytes(4)
+        body = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        with self.send_lock:
+            self.sock.sendall(head + mask + body)
+
+    def send_text(self, text):
+        self.send_frame(1, text.encode("utf-8"))
+
+    def reader(self):
+        message = b""
+        try:
+            while True:
+                b0, b1 = self.recv_exact(2)
+                n = b1 & 127
+                if n == 126:
+                    n = struct.unpack("!H", self.recv_exact(2))[0]
+                elif n == 127:
+                    n = struct.unpack("!Q", self.recv_exact(8))[0]
+                if b1 & 128 or n + len(message) > MAX_MESSAGE:
+                    raise OSError("bad frame")
+                payload = self.recv_exact(n)
+                op = b0 & 15
+                if op == 8:
+                    break
+                if op == 9:
+                    self.send_frame(10, payload[:125])
+                elif op in (0, 1):
+                    message += payload
+                    if b0 & 128:
+                        text, message = message.decode("utf-8", "replace"), b""
+                        self.packet(text)
+        except (OSError, ValueError, RecursionError):
+            pass
+        except Exception as err:  # never leave a dead reader behind a live session
+            log("reader stopped:", type(err).__name__)
+        self.close()
+
+    def packet(self, text):
+        if text[:1] == "0":
+            self.send_text("40")
+        elif text == "2":
+            self.send_text("3")
+        elif text[:2] == "40":
+            self.joined.set()
+        elif text[:2] in ("41", "44"):
+            raise OSError("refused")
+        elif text[:2] in ("42", "43"):
+            m = re.match(r"4[23](\d{0,9})", text)
+            args = json.loads(text[m.end():])
+            if not isinstance(args, list):
+                return
+            if text[1] == "3":
+                with self.calls_lock:
+                    slot = self.calls.pop(int(m.group(1) or 0), None)
+                if slot:
+                    slot["answer"] = args
+                    slot["event"].set()
+            elif args and isinstance(args[0], str):
+                if args[0] == "autoLogin":
+                    self.auto_login.set()
+                if args[0] in ("autoLogin", "loginRequired"):
+                    self.greeted.set()
+                self.on_event(self, args[0], args[1:])
+
+    def call(self, event, *args):
+        """Emit and wait for the acknowledgement's first argument."""
+        slot = {"event": threading.Event(), "answer": None}
+        with self.calls_lock:
+            if self.closed:
+                raise ApiError("unreachable")
+            self.next_call += 1
+            rid = self.next_call
+            self.calls[rid] = slot
+        try:
+            self.send_text("42%d%s" % (rid, json.dumps([event] + list(args))))
+        except OSError:
+            self.close()
+            raise ApiError("unreachable")
+        slot["event"].wait(CALL_TIMEOUT)
+        with self.calls_lock:
+            self.calls.pop(rid, None)
+        if slot["answer"] is None:
+            raise ApiError("unreachable" if self.closed else "timeout")
+        first = slot["answer"][0] if slot["answer"] else None
+        return first if isinstance(first, dict) else {}
+
+    def close(self):
+        with self.calls_lock:
+            if self.closed:
+                return
+            self.closed = True
+            waiting = list(self.calls.values())
+            self.calls = {}
+        for slot in waiting:
+            slot["event"].set()
+        self.joined.set()
+        self.greeted.set()
+        if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.on_close(self)
+
+
+# ------------------------------------------------------------------ model
+
+def clean_monitor(d):
+    """Keep what is shown. Everything else, credentials included, stops here."""
+    if not isinstance(d, dict):
+        return None
+    mid = monitor_id(d.get("id"))
+    if mid is None:
+        return None
+    kind = s(d.get("type"), 30)
+    path = d.get("path") if isinstance(d.get("path"), list) else []
+    target = ""
+    link = ""
+    if kind in ("http", "keyword", "json-query", "real-browser"):
+        link = web_link(d.get("url"))
+        target = re.sub(r"^https?://", "", link.split("?")[0]).rstrip("/")
+    elif d.get("hostname"):
+        target = s(d.get("hostname"), 200)
+        if d.get("port") and kind not in ("ping", "dns"):
+            target += ":" + s(d.get("port"), 6)
+    tags = []
+    for t in (d.get("tags") if isinstance(d.get("tags"), list) else [])[:20]:
+        if isinstance(t, dict) and t.get("name"):
+            tags.append(s(t.get("name"), 60) + (": " + s(t.get("value"), 60) if t.get("value") else ""))
+    return {
+        "id": mid,
+        "name": s(d.get("name"), 120) or "#%d" % mid,
+        "kind": kind,
+        "group": " / ".join(s(x, 60) for x in path[:-1][:6]),
+        "tags": tags,
+        "target": target,
+        "link": link,
+        "active": d.get("active") not in (False, 0) and not d.get("forceInactive"),
+        "interval": int(num(d.get("interval"), 60, 1, 10 ** 7)),
+    }
+
+
+def clean_beat(d):
+    if not isinstance(d, dict):
+        return None
+    status = d.get("status")
+    if isinstance(status, bool) or status not in (0, 1, 2, 3):
+        return None
+    ping = d.get("ping")
+    return {
+        "status": int(status),
+        "at": parse_time(d.get("time")),
+        "msg": s(d.get("msg"), 300),
+        "ping": round(num(ping, 0, 0, 10 ** 7), 1) if isinstance(ping, (int, float)) and not isinstance(ping, bool) else None,
+    }
+
+
+def outages(rows, now):
+    """Turn status changes (newest first) into outages with a length."""
+    out = []
+    ended = None
+    for r in rows:
+        b = clean_beat(r)
+        if not b or not b["at"]:
+            continue
+        if b["status"] == DOWN:
+            out.append({"at": b["at"], "seconds": max(0, (ended or now) - b["at"]),
+                        "ongoing": ended is None, "msg": b["msg"]})
+            # Two reports in a row are one outage told twice: keep the older start.
+            if len(out) > 1 and out[-2]["_end"] == ended:
+                del out[-2]
+            out[-1]["_end"] = ended
+        elif b["status"] in (UP, MAINTENANCE):
+            ended = b["at"]
+    for o in out:
+        del o["_end"]
+    return out
+
+
+def shrink_chart(rows, hours, now, buckets=96):
+    """Uptime Kuma's minute or hour figures, as a fixed number of columns."""
+    width = hours * 3600.0 / buckets
+    start = now - hours * 3600
+    cols = [[0, 0, 0.0, 0] for _ in range(buckets)]
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        i = int((num(r.get("timestamp"), 0, 0, 10 ** 11) - start) // width)
+        if not 0 <= i < buckets:
+            continue
+        up, down = num(r.get("up")), num(r.get("down"))
+        cols[i][0] += up
+        cols[i][1] += down
+        if up and r.get("avgPing") is not None:
+            cols[i][2] += num(r.get("avgPing")) * up
+            cols[i][3] += up
+    return [{"up": round(u / (u + d), 4) if u + d else None,
+             "ping": round(p / n, 1) if n else None} for u, d, p, n in cols]
+
+
+class App:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.session = {"state": "starting", "server": "", "user": "", "error": ""}
+        self.link = None
+        self.token = ""
+        self.generation = 0          # a new sign-in or sign-out retires older retries
+        self.backoff = 2
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.pending_lock = threading.Lock()
+        self.pending = 0
+        self.login_lock = threading.Lock()
+        self.options = {"notify": True, "settle": 10, "certDays": 14}
+        self.reset_model()
+        self.load_state("")
+        self.push_timer = None
+        self.dirty = set()
+        self.full = False
+        self.alert_timer = None
+        self.downs = {}              # id -> first seen, waiting to be announced
+        self.ups = {}                # id -> outage length
+
+    def reset_model(self):
+        self.monitors = {}
+        self.beats = {}
+        self.since = {}
+        self.stats = {}
+        self.maintenances = {}
+        self.recheck = set()
+        self.have_list = False
+
+    # --------------------------------------------------------- saved state
+
+    def load_state(self, server):
+        data = read_json(STATE_FILE)
+        if data.get("server") != server:
+            data = {}
+
+        def table(name, lo=0, hi=10 ** 11):
+            src = data.get(name) if isinstance(data.get(name), dict) else {}
+            return {monitor_id(k): int(num(v, 0, lo, hi)) for k, v in list(src.items())[:MAX_MONITORS] if monitor_id(k)}
+        self.state_server = server
+        self.muted = table("muted")          # id -> when it was ignored
+        self.announced = table("announced")  # id -> when the outage we told about began
+        self.certs = table("certs")          # id -> last step announced
+        self.ours = {}                       # id -> [maintenance id, end]
+        src = data.get("maintenance") if isinstance(data.get("maintenance"), dict) else {}
+        for k, v in list(src.items())[:MAX_MONITORS]:
+            if monitor_id(k) and isinstance(v, list) and len(v) == 2 and monitor_id(v[0]):
+                self.ours[monitor_id(k)] = [monitor_id(v[0]), int(num(v[1], 0, 0, 10 ** 11))]
+
+    def save_state(self):
+        with self.lock:
+            data = {"server": self.state_server, "muted": self.muted, "announced": self.announced,
+                    "certs": self.certs, "maintenance": self.ours}
+            text = json.dumps(data)
+            try:
+                write_private(STATE_FILE, text)
+            except OSError as err:
+                log("cannot save state:", err)
+
+    # --------------------------------------------------------- session
+
+    def start(self):
+        threading.Thread(target=self.ticker, daemon=True).start()
+        self.pool.submit(self.restore)
+
+    def set_session(self, state, server, user, error=""):
+        with self.lock:
+            self.session = {"state": state, "server": server, "user": user, "error": error}
+            msg = dict(type="session", **self.session)
+        emit(msg)
+
+    def restore(self):
+        cfg = read_json(CONFIG_FILE)
+        server, user = s(cfg.get("server"), 500), s(cfg.get("user"), 200)
+        if not server:
+            self.set_session("loggedOut", "", "")
+            return
+        try:
+            server = normalize_url(server)
+            token = keyring_lookup(server, user) if user else ""
+        except ApiError as err:
+            self.set_session("loggedOut" if err.code != "noKeyring" else "error", server, user, err.code)
+            return
+        if user and not token:
+            self.set_session("loggedOut", server, user, "expired")
+            return
+        with self.lock:
+            self.generation += 1
+            gen = self.generation
+            self.token = token
+            self.load_state(server)
+        self.set_session("connecting", server, user)
+        self.reconnect(gen, server, user)
+
+    def open_link(self, server):
+        with self.lock:
+            old, self.link = self.link, None
+        if old:
+            old.close()
+        link = Link(server, self.on_event, self.on_close)
+        with self.lock:
+            # Before connecting: a server without sign-in sends its lists at once.
+            self.reset_model()
+            self.link = link
+        link.connect()
+        return link
+
+    def reconnect(self, gen, server, user):
+        with self.login_lock:
+            if gen != self.generation:
+                return
+            try:
+                link = self.open_link(server)
+                if user:
+                    answer = link.call("loginByToken", self.token)
+                    if answer.get("ok") is not True:
+                        with self.lock:
+                            self.generation += 1
+                            self.link = None
+                        link.close()
+                        self.set_session("loggedOut", server, user, "expired")
+                        return
+                elif not link.auto_login.is_set():
+                    link.close()
+                    self.set_session("loggedOut", server, user, "expired")
+                    return
+                self.backoff = 2
+                self.ready(server, user)
+            except ApiError as err:
+                self.lost(gen, server, user, err.code)
+
+    def lost(self, gen, server, user, code):
+        with self.lock:
+            if gen != self.generation:
+                return
+            delay, self.backoff = self.backoff, min(60, self.backoff * 2)
+        self.set_session("error", server, user, code)
+        t = threading.Timer(delay, self.reconnect, (gen, server, user))
+        t.daemon = True
+        t.start()
+
+    def on_close(self, link):
+        with self.lock:
+            if link is not self.link:
+                return
+            self.link = None
+            gen, ses = self.generation, dict(self.session)
+        if ses["state"] == "ready":
+            self.lost(gen, ses["server"], ses["user"], "unreachable")
+
+    def ready(self, server, user):
+        self.set_session("ready", server, user)
+        with self.lock:
+            # Histories may have come before the monitors they belong to.
+            for mid in self.monitors:
+                self.judge(mid)
+        self.push(full=True)
+        self.pool.submit(self.settle_in)
+
+    def settle_in(self):
+        """After signing in: how long has each broken monitor been broken?"""
+        time.sleep(1)
+        with self.lock:
+            link = self.link
+            want = [i for i in self.monitors if self.status(i) == DOWN and self.since.get(i, (0, False))[1] is False]
+        for mid in want[:50]:
+            try:
+                rows = link.call("monitorImportantHeartbeatListPaged", mid, 0, 1).get("data") if link else None
+            except ApiError:
+                return
+            b = clean_beat(rows[0]) if isinstance(rows, list) and rows else None
+            if b and b["status"] == DOWN and b["at"]:
+                with self.lock:
+                    self.since[mid] = (b["at"], True)
+                self.push(mid)
+        self.expire_maintenance()
+
+    # --------------------------------------------------------- events
+
+    def on_event(self, link, name, args):
+        with self.lock:
+            if link is not self.link:
+                return
+            fn = getattr(self, "e_" + name, None)
+            if fn:
+                fn(*args[:3])
+
+    def e_monitorList(self, data=None, *_):
+        if not isinstance(data, dict):
+            return
+        new = {}
+        for d in list(data.values())[:MAX_MONITORS]:
+            m = clean_monitor(d)
+            if m:
+                new[m["id"]] = m
+        self.monitors = new
+        self.have_list = True
+        for table in (self.beats, self.since, self.stats, self.downs, self.ups):
+            for k in [k for k in table if k not in new]:
+                del table[k]
+        gone = [k for t in (self.muted, self.announced, self.certs) for k in t if k not in new]
+        if gone:
+            for t in (self.muted, self.announced, self.certs):
+                for k in gone:
+                    t.pop(k, None)
+            self.save_state()
+        self.push(full=True)
+
+    def e_updateMonitorIntoList(self, data=None, *_):
+        if not isinstance(data, dict):
+            return
+        for d in list(data.values())[:MAX_MONITORS]:
+            m = clean_monitor(d)
+            if m and (m["id"] in self.monitors or len(self.monitors) < MAX_MONITORS):
+                self.monitors[m["id"]] = m
+                self.push(m["id"])
+
+    def e_deleteMonitorFromList(self, mid=None, *_):
+        mid = monitor_id(mid)
+        if mid in self.monitors:
+            for t in (self.monitors, self.beats, self.since, self.stats, self.downs, self.ups,
+                      self.muted, self.announced, self.certs):
+                t.pop(mid, None)
+            self.save_state()
+            self.push(full=True)
+
+    def e_heartbeatList(self, mid=None, rows=None, overwrite=False, *_):
+        mid = monitor_id(mid)
+        if mid is None or not isinstance(rows, list) or len(self.beats) >= MAX_MONITORS:
+            return
+        beats = [b for b in (clean_beat(r) for r in rows[-MAX_BEATS:]) if b]
+        self.beats[mid] = beats if overwrite or mid not in self.beats else (beats + self.beats[mid])[-MAX_BEATS:]
+        self.trace_since(mid)
+        self.judge(mid)
+        self.push(mid)
+
+    def e_heartbeat(self, data=None, *_):
+        b = clean_beat(data)
+        mid = monitor_id(data.get("monitorID")) if b else None
+        if mid is None or (mid not in self.beats and len(self.beats) >= MAX_MONITORS):
+            return
+        beats = self.beats.setdefault(mid, [])
+        if not beats or beats[-1]["status"] != b["status"]:
+            self.since[mid] = (b["at"] or int(time.time()), True)
+        beats.append(b)
+        del beats[:-MAX_BEATS]
+        self.recheck.discard(mid)
+        self.judge(mid)
+        self.push(mid)
+
+    def e_uptime(self, mid=None, period=None, value=None):
+        self.stat(mid, {"24": "up24", "720": "up30"}.get(str(period)), value, 1, 5)
+
+    def e_avgPing(self, mid=None, value=None, *_):
+        self.stat(mid, "avgPing", value, 10 ** 7, 1)
+
+    def stat(self, mid, key, value, hi, digits):
+        mid = monitor_id(mid)
+        if mid is None or key is None or len(self.stats) > MAX_MONITORS:
+            return
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        value = round(num(value, 0, 0, hi), digits) if ok else None
+        if self.stats.setdefault(mid, {}).get(key) != value:
+            self.stats[mid][key] = value
+            self.push(mid)
+
+    def e_certInfo(self, mid=None, text=None, *_):
+        mid = monitor_id(mid)
+        if mid is None or not isinstance(text, str) or len(text) > 200000:
+            return
+        try:
+            info = json.loads(text)
+        except (ValueError, RecursionError):
+            return
+        cert = info.get("certInfo") if isinstance(info, dict) else None
+        end = 0
+        if isinstance(cert, dict):
+            end = parse_time(cert.get("validTo"))
+            if not end and isinstance(cert.get("daysRemaining"), (int, float)):
+                end = int(time.time() + num(cert["daysRemaining"], 0, -3650, 36500) * 86400)
+        if end:
+            self.stats.setdefault(mid, {})["certEnd"] = end
+            self.push(mid)
+
+    def e_maintenanceList(self, data=None, *_):
+        if isinstance(data, dict):
+            self.maintenances = {monitor_id(k): v for k, v in list(data.items())[:MAX_MONITORS]
+                                 if monitor_id(k) and isinstance(v, dict)}
+
+    def trace_since(self, mid):
+        """When did the current status begin? (time, whether that is exact)"""
+        beats = self.beats.get(mid) or []
+        if not beats:
+            return
+        i = len(beats) - 1
+        while i > 0 and beats[i - 1]["status"] == beats[-1]["status"]:
+            i -= 1
+        self.since[mid] = (beats[i]["at"], i > 0)
+
+    def status(self, mid):
+        m = self.monitors.get(mid)
+        if not m:
+            return None
+        if not m["active"]:
+            return "paused"
+        if mid in self.ours and self.ours[mid][1] > time.time():
+            return MAINTENANCE
+        beats = self.beats.get(mid)
+        if mid in self.recheck or not beats:
+            return PENDING
+        return beats[-1]["status"]
+
+    # --------------------------------------------------------- alerts
+
+    def judge(self, mid):
+        """Called on every beat: does this one need telling?"""
+        beats = self.beats.get(mid)
+        m = self.monitors.get(mid)
+        if not beats or not m or m["kind"] == "group":
+            return
+        status = self.status(mid)
+        if status == UP:
+            self.downs.pop(mid, None)
+            changed = False
+            if mid in self.muted or mid in self.announced:
+                began = self.announced.pop(mid, None) or self.muted.get(mid)
+                self.muted.pop(mid, None)
+                self.ups[mid] = max(0, int(time.time()) - began)
+                self.plan_alerts()
+                changed = True
+            if changed:
+                self.save_state()
+        elif status == DOWN:
+            self.ups.pop(mid, None)
+            if mid not in self.muted and mid not in self.announced and mid not in self.downs:
+                self.downs[mid] = time.time()
+                self.plan_alerts()
+
+    def plan_alerts(self):
+        """Wait a moment, so that one broken router is one message."""
+        if self.alert_timer:
+            return
+        self.alert_timer = threading.Timer(self.options["settle"], self.flush_alerts)
+        self.alert_timer.daemon = True
+        self.alert_timer.start()
+
+    def flush_alerts(self):
+        with self.lock:
+            self.alert_timer = None
+            if self.session["state"] != "ready" or not self.have_list:
+                if self.downs or self.ups:
+                    self.plan_alerts()
+                return
+            now = int(time.time())
+            down = [i for i in self.downs if self.status(i) == DOWN and i not in self.muted]
+            up = [(i, sec) for i, sec in self.ups.items() if self.status(i) == UP]
+            self.downs, self.ups = {}, {}
+            for i in down:
+                self.announced[i] = self.since.get(i, (now, True))[0] or now
+            if down:
+                self.save_state()
+            msgs = []
+            if down:
+                msgs.append({"type": "alert", "kind": "down", "items": [
+                    {"name": self.monitors[i]["name"], "msg": self.beats[i][-1]["msg"]} for i in down[:50]],
+                    "count": len(down)})
+            if up:
+                msgs.append({"type": "alert", "kind": "up", "items": [
+                    {"name": self.monitors[i]["name"], "seconds": sec} for i, sec in up[:50]], "count": len(up)})
+            notify = self.options["notify"]
+        for m in msgs if notify else []:
+            HUB.first(m)
+
+    def check_certs(self):
+        with self.lock:
+            limit = self.options["certDays"]
+            if self.session["state"] != "ready" or not self.options["notify"]:
+                return
+            due, changed = [], False
+            for mid, st in self.stats.items():
+                if not st.get("certEnd") or mid not in self.monitors or not self.monitors[mid]["active"]:
+                    continue
+                days = int((st["certEnd"] - time.time()) // 86400)
+                if days > limit or limit == 0:
+                    if mid in self.certs:
+                        del self.certs[mid]
+                        changed = True
+                    continue
+                step = min([x for x in (limit,) + CERT_STEPS if x <= limit and x >= days] or [0])
+                if mid not in self.certs or step < self.certs[mid]:
+                    self.certs[mid] = step
+                    changed = True
+                    due.append({"name": self.monitors[mid]["name"], "days": days})
+            if changed:
+                self.save_state()
+        if due:
+            HUB.first({"type": "alert", "kind": "cert", "items": due[:50], "count": len(due)})
+
+    def ticker(self):
+        n = 0
+        while True:
+            time.sleep(20)
+            n += 1
+            try:
+                self.expire_maintenance()
+                if n % 3 == 0:
+                    self.check_certs()
+            except ApiError:
+                pass
+            except Exception as err:
+                log("ticker:", repr(err))
+
+    # --------------------------------------------------------- output
+
+    def view(self, mid):
+        m = self.monitors[mid]
+        beats = self.beats.get(mid) or []
+        last = beats[-1] if beats else None
+        st = self.stats.get(mid, {})
+        status = self.status(mid)
+        return dict(m, status={DOWN: "down", UP: "up", PENDING: "pending", MAINTENANCE: "maintenance"}.get(status, status),
+                    since=self.since.get(mid, (0, False))[0], at=last["at"] if last else 0,
+                    msg=last["msg"] if last else "", ping=last["ping"] if last else None,
+                    avgPing=st.get("avgPing"), up24=st.get("up24"), up30=st.get("up30"), certEnd=st.get("certEnd", 0),
+                    muted=mid in self.muted, maintUntil=self.ours.get(mid, [0, 0])[1],
+                    beats=[[b["status"], b["ping"]] for b in beats[-SHOWN_BEATS:]])
+
+    def snapshot(self):
+        with self.lock:
+            return {"type": "snapshot", "known": self.have_list, "monitors": [self.view(i) for i in self.monitors]}
+
+    def push(self, mid=None, full=False):
+        """Coalesced: forty checks in one second become one redraw."""
+        with self.lock:
+            if full:
+                self.full = True
+            elif mid is not None:
+                self.dirty.add(mid)
+            if self.push_timer:
+                return
+            self.push_timer = threading.Timer(0.25, self.flush_push)
+            self.push_timer.daemon = True
+            self.push_timer.start()
+
+    def flush_push(self):
+        with self.lock:
+            self.push_timer = None
+            dirty, full = self.dirty, self.full
+            self.dirty, self.full = set(), False
+            msg = self.snapshot() if full else {
+                "type": "monitors", "monitors": [self.view(i) for i in dirty if i in self.monitors]}
+        if full or msg["monitors"]:
+            emit(msg)
+
+    def greet(self, client):
+        with self.lock:
+            session, snap = dict(type="session", **self.session), self.snapshot()
+        client.send(session)
+        client.send(snap)
+
+    # --------------------------------------------------------- commands
+
+    def handle(self, msg, client):
+        rid = msg.get("id")
+        fn = getattr(self, "c_" + s(msg.get("cmd"), 40), None)
+        if not fn:
+            client.send({"type": "reply", "id": rid, "ok": False, "error": "unknownCommand"})
+            return
+        with self.pending_lock:
+            if self.pending >= MAX_PENDING:
+                client.send({"type": "reply", "id": rid, "ok": False, "error": "busy"})
+                return
+            self.pending += 1
+
+        def job():
+            try:
+                answer = {"type": "reply", "id": rid, "ok": True, "data": fn(msg)}
+            except ApiError as err:
+                answer = {"type": "reply", "id": rid, "ok": False, "error": err.code, "message": s(err.message)}
+            except Exception as err:  # keep the helper alive whatever happens
+                log("command failed:", type(err).__name__)
+                answer = {"type": "reply", "id": rid, "ok": False, "error": "internal"}
+            finally:
+                with self.pending_lock:
+                    self.pending -= 1
+            client.send(answer)
+
+        self.pool.submit(job)
+
+    def need(self, msg=None):
+        """The live link, and the monitor the command is about."""
+        with self.lock:
+            link = self.link
+            if not link or self.session["state"] != "ready":
+                raise ApiError("unreachable")
+            if msg is None:
+                return link
+            mid = monitor_id(msg.get("monitor"))
+            if mid not in self.monitors:
+                raise ApiError("noMonitor")
+            return link, mid
+
+    @staticmethod
+    def check(answer):
+        if answer.get("ok") is not True:
+            raise ApiError("refused", s(answer.get("msg")))
+        return answer
+
+    def c_configure(self, msg):
+        with self.lock:
+            self.options = {"notify": msg.get("notify") is not False,
+                            "settle": num(msg.get("settle"), 10, 0, 600),
+                            "certDays": int(num(msg.get("certDays"), 14, 0, 90))}
+        return {}
+
+    def c_login(self, msg):
+        server = normalize_url(msg.get("server"))
+        user = s(msg.get("user"), 200).strip()
+        password, code = msg.get("password"), s(msg.get("code"), 12).strip()
+        if user and (not isinstance(password, str) or not password):
+            raise ApiError("missing")
+        with self.login_lock:
+            with self.lock:
+                self.generation += 1
+                self.load_state(server)
+            self.set_session("connecting", server, user)
+            token = ""
+            try:
+                link = self.open_link(server)
+                if user:
+                    answer = link.call("login", {"username": user, "password": password, "token": code})
+                    if answer.get("tokenRequired"):
+                        raise ApiError("needCode")
+                    if answer.get("ok") is not True:
+                        why = s(answer.get("msg"), 100)
+                        raise ApiError("badCode" if why == "authInvalidToken" else
+                                       "auth" if why == "authIncorrectCreds" else "refused", why)
+                    token = s(answer.get("token"), 4096)
+                    if not token:
+                        raise ApiError("refused")
+                    keyring_store(server, user, token)
+                elif not link.auto_login.is_set():
+                    raise ApiError("missing")
+                write_private(CONFIG_FILE, json.dumps({"server": server, "user": user}, indent=2) + "\n")
+            except ApiError as err:
+                with self.lock:
+                    old, self.link = self.link, None
+                if old:
+                    old.close()
+                self.set_session("loggedOut", server, user, err.code)
+                raise
+            self.token = token
+            self.backoff = 2
+            self.ready(server, user)
+        return {}
+
+    def c_logout(self, msg):
+        with self.lock:
+            self.generation += 1
+            ses = dict(self.session)
+            old, self.link = self.link, None
+            self.token = ""
+            self.reset_model()
+            self.downs, self.ups = {}, {}
+        if old:
+            old.close()
+        if ses["user"]:
+            keyring_clear(ses["server"], ses["user"])
+        try:
+            os.unlink(CONFIG_FILE)
+        except OSError:
+            pass
+        self.set_session("loggedOut", "", "")
+        self.push(full=True)
+        return {}
+
+    def c_refresh(self, msg):
+        """Ask again now, whatever the connection looked like."""
+        with self.lock:
+            link, ses = self.link, dict(self.session)
+        if link and ses["state"] == "ready":
+            try:
+                self.check(link.call("getMonitorList"))
+                return {}
+            except ApiError:
+                link.close()
+        if ses["state"] == "loggedOut":
+            raise ApiError("loggedOut")
+        self.backoff = 2
+        self.restore()
+        return {}
+
+    def c_detail(self, msg):
+        link, mid = self.need(msg)
+        hours = 720 if msg.get("hours") == 720 else 24
+        now = int(time.time())
+        chart = self.check(link.call("getMonitorChartData", mid, hours)).get("data")
+        rows = self.check(link.call("monitorImportantHeartbeatListPaged", mid, 0, 60)).get("data")
+        return {"monitor": mid, "hours": hours, "chart": shrink_chart(chart, hours, now),
+                "outages": outages(rows if isinstance(rows, list) else [], now)[:12]}
+
+    def c_mute(self, msg):
+        with self.lock:
+            mid = monitor_id(msg.get("monitor"))
+            if mid not in self.monitors:
+                raise ApiError("noMonitor")
+            if msg.get("on") is False:
+                self.muted.pop(mid, None)
+                # The user knows about it: no notification for putting it back.
+                if self.status(mid) == DOWN:
+                    self.announced[mid] = self.since.get(mid, (0, False))[0] or int(time.time())
+            else:
+                if self.status(mid) != DOWN:
+                    raise ApiError("notDown")
+                self.muted[mid] = self.announced.pop(mid, None) or self.since.get(mid, (0, False))[0] or int(time.time())
+                self.downs.pop(mid, None)
+            self.save_state()
+        self.push(mid)
+        return {}
+
+    def c_pause(self, msg):
+        link, mid = self.need(msg)
+        self.check(link.call("pauseMonitor", mid))
+        with self.lock:
+            for t in (self.muted, self.announced, self.downs, self.ups):
+                t.pop(mid, None)
+            self.save_state()
+        return {}
+
+    def c_resume(self, msg):
+        link, mid = self.need(msg)
+        self.check(link.call("resumeMonitor", mid))
+        with self.lock:
+            self.recheck.add(mid)
+        self.push(mid)
+        return {}
+
+    # A maintenance window is a real one in Uptime Kuma, so its own
+    # notifications stay quiet too. It carries a mark, and only windows with
+    # that mark are ever deleted from here.
+
+    def c_maintenance(self, msg):
+        link, mid = self.need(msg)
+        minutes = int(num(msg.get("minutes"), 60, 5, 1440))
+        with self.lock:
+            name = self.monitors[mid]["name"]
+            if mid in self.ours:
+                raise ApiError("busy")
+        now = datetime.now(timezone.utc)
+        end = now + timedelta(minutes=minutes)
+        fmt = "%Y-%m-%d %H:%M:%S"
+        answer = self.check(link.call("addMaintenance", {
+            "title": "%s (%d min)" % (name, minutes), "description": MAINTENANCE_MARK, "strategy": "single",
+            "active": True, "intervalDay": 1, "cron": "", "durationMinutes": minutes, "timezoneOption": "UTC",
+            "dateRange": [(now - timedelta(seconds=5)).strftime(fmt), end.strftime(fmt)],
+            "timeRange": [{"hours": 0, "minutes": 0}, {"hours": 0, "minutes": 0}], "weekdays": [], "daysOfMonth": []}))
+        window = monitor_id(answer.get("maintenanceID"))
+        if window is None:
+            raise ApiError("refused")
+        try:
+            self.check(link.call("addMonitorMaintenance", window, [{"id": mid}]))
+        except ApiError:
+            link.call("deleteMaintenance", window)
+            raise
+        with self.lock:
+            self.ours[mid] = [window, int(end.timestamp())]
+            self.downs.pop(mid, None)
+            self.save_state()
+        self.push(mid)
+        return {}
+
+    def c_endMaintenance(self, msg):
+        link, mid = self.need(msg)
+        with self.lock:
+            window = self.ours.get(mid)
+        if not window:
+            raise ApiError("notOurs")
+        self.drop_window(link, mid, window[0])
+        return {}
+
+    def drop_window(self, link, mid, window):
+        with self.lock:
+            known = self.maintenances.get(window)
+        if known is not None and known.get("description") == MAINTENANCE_MARK:
+            self.check(link.call("deleteMaintenance", window))
+        with self.lock:
+            self.ours.pop(mid, None)
+            if self.beats.get(mid) and self.beats[mid][-1]["status"] == MAINTENANCE:
+                self.recheck.add(mid)
+            self.save_state()
+        self.push(mid)
+
+    def expire_maintenance(self):
+        """Clear away our finished windows instead of leaving a trail of them."""
+        with self.lock:
+            link = self.link if self.session["state"] == "ready" else None
+            done = [(m, w[0]) for m, w in self.ours.items() if w[1] <= time.time()]
+        if link:
+            for mid, window in done:
+                self.drop_window(link, mid, window)
+
+
+# ------------------------------------------------------------------ several bars
+
+def runtime_dir():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        return runtime
+    runtime = os.path.join("/tmp", "%s-%d" % (APP, os.getuid()))
+    if os.path.islink(runtime):
+        raise SystemExit("refusing symlinked runtime dir")
+    private_dir(runtime)
+    if os.lstat(runtime).st_uid != os.getuid():
+        raise SystemExit("runtime dir not owned by this user")
+    return runtime
+
+
+def serve_clients(app, path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old = os.umask(0o177)
+    try:
+        srv.bind(path)
+    finally:
+        os.umask(old)
+    srv.listen(8)
+    while True:
+        conn, _ = srv.accept()
+        try:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            uid = int.from_bytes(creds[4:8], sys.byteorder)
+        except OSError:
+            uid = -1
+        if uid != os.getuid():
+            conn.close()
+            continue
+        client = SocketClient(conn)
+        HUB.add(client)
+        app.greet(client)
+        threading.Thread(target=read_client, args=(app, client), daemon=True).start()
+
+
+def read_lines(stream):
+    while True:
+        raw = stream.readline(65536)
+        if not raw:
+            return
+        try:
+            msg = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(msg, dict):
+            yield msg
+
+
+def read_client(app, client):
+    try:
+        with client.conn.makefile("rb") as fh:
+            for msg in read_lines(fh):
+                app.handle(msg, client)
+    except OSError:
+        pass
+    HUB.drop(client)
+
+
+def relay(path):
+    """Another bar already runs the helper: just pass lines through."""
+    sk = None
+    for _ in range(50):
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sk.connect(path)
+            break
+        except OSError:
+            sk.close()
+            sk = None
+            time.sleep(0.1)
+    if sk is None:
+        log("no primary helper answering")
+        os._exit(1)
+
+    def up():
+        try:
+            while True:
+                raw = sys.stdin.buffer.readline(65536)
+                if not raw:
+                    break
+                sk.sendall(raw)
+        except OSError:
+            pass
+        os._exit(0)
+
+    threading.Thread(target=up, daemon=True).start()
+    try:
+        while True:
+            chunk = sk.recv(65536)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+    except (OSError, ValueError):
+        pass
+    # The primary went away: exit, the widget starts us again and one of
+    # the bars becomes the new primary.
+    os._exit(0)
+
+
+def main():
+    import fcntl
+    rt = runtime_dir()
+    ctl = os.path.join(rt, APP + ".sock")
+    lock_fd = os.open(os.path.join(rt, APP + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        relay(ctl)
+        return
+    stdio = StdioClient()
+    HUB.add(stdio)
+    app = App()
+    threading.Thread(target=serve_clients, args=(app, ctl), daemon=True).start()
+    app.start()
+    for msg in read_lines(sys.stdin.buffer):
+        app.handle(msg, stdio)
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
