@@ -57,6 +57,7 @@ MAX_STR = 300
 CONNECT_TIMEOUT = 10
 CALL_TIMEOUT = 15
 SILENCE = 70                     # Uptime Kuma pings every 25 s
+MESSAGE_TIME = 30                # from the first byte of a message to its last
 MAX_PENDING = 16
 MAINTENANCE_MARK = "Started from the Omarchy bar"
 CERT_STEPS = (30, 14, 7, 3, 1, 0)
@@ -223,11 +224,20 @@ def read_json(path, limit=1024 * 1024):
         return {}
 
 
+def local_ip(text):
+    ip = ipaddress.ip_address(text.split("%")[0])
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
 def local_host(host):
-    """Is this a machine on the user's own network, where plain http is usual?"""
+    """Does this look like the user's own network, where plain http is usual?
+
+    Only a first answer, for a clear message: Link.connect checks the address
+    really reached, since any name can resolve to a machine on the Internet.
+    """
     try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_private or ip.is_loopback or ip.is_link_local
+        return local_ip(host)
     except ValueError:
         pass
     host = host.lower().rstrip(".")
@@ -313,6 +323,7 @@ class Link:
         self.on_close = on_close
         self.sock = None
         self.buf = b""
+        self.deadline = 0            # when the peer must have delivered by
         self.send_lock = threading.Lock()
         self.calls = {}
         self.calls_lock = threading.Lock()
@@ -329,6 +340,8 @@ class Link:
         try:
             sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
             self.sock = sock
+            if not tls and not local_ip(sock.getpeername()[0]):
+                raise ApiError("plainHttp")   # nothing has been sent yet
             if tls:
                 self.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
             self.sock.settimeout(CONNECT_TIMEOUT)
@@ -365,7 +378,7 @@ class Link:
             self.close()
             # A proxy answering for a server that is off is not a wrong address.
             raise ApiError("unreachable" if status in ("502", "503", "504") else "notKuma")
-        self.sock.settimeout(SILENCE)
+        self.deadline = time.monotonic() + SILENCE
         threading.Thread(target=self.reader, daemon=True).start()
         if not self.joined.wait(CONNECT_TIMEOUT) or self.closed:
             self.close()
@@ -377,6 +390,12 @@ class Link:
 
     def recv_exact(self, n):
         while len(self.buf) < n:
+            # One deadline for the whole message: a timeout per read would let a
+            # trickle of bytes keep a dead connection looking alive.
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise OSError("too slow")
+            self.sock.settimeout(left)
             chunk = self.sock.recv(max(65536, min(n - len(self.buf), 1 << 20)))
             if not chunk:
                 raise OSError("closed")
@@ -402,9 +421,13 @@ class Link:
 
     def reader(self):
         message = b""
+        started = False
         try:
             while True:
                 b0, b1 = self.recv_exact(2)
+                if not started:
+                    started = True
+                    self.deadline = min(self.deadline, time.monotonic() + MESSAGE_TIME)
                 n = b1 & 127
                 if n == 126:
                     n = struct.unpack("!H", self.recv_exact(2))[0]
@@ -423,6 +446,9 @@ class Link:
                     if b0 & 128:
                         text, message = message.decode("utf-8", "replace"), b""
                         self.packet(text)
+                        # Only a complete message counts as a sign of life.
+                        started = False
+                        self.deadline = time.monotonic() + SILENCE
         except (OSError, ValueError, RecursionError):
             pass
         except Exception as err:  # never leave a dead reader behind a live session
@@ -625,6 +651,7 @@ class App:
         self.stats = {}
         self.maintenances = {}
         self.recheck = set()
+        self.heard = {}              # id -> when its last check reached us
         self.have_list = False
 
     # --------------------------------------------------------- saved state
@@ -795,7 +822,7 @@ class App:
                 new[m["id"]] = m
         self.monitors = new
         self.have_list = True
-        for table in (self.beats, self.since, self.stats, self.downs, self.ups):
+        for table in (self.beats, self.since, self.stats, self.heard, self.downs, self.ups):
             for k in [k for k in table if k not in new]:
                 del table[k]
         gone = [k for t in (self.muted, self.announced, self.certs) for k in t if k not in new]
@@ -830,6 +857,7 @@ class App:
             return
         beats = [b for b in (clean_beat(r) for r in rows[-MAX_BEATS:]) if b]
         self.beats[mid] = beats if overwrite or mid not in self.beats else (beats + self.beats[mid])[-MAX_BEATS:]
+        self.heard[mid] = time.monotonic()
         self.trace_since(mid)
         self.judge(mid)
         self.push(mid)
@@ -845,6 +873,7 @@ class App:
         beats.append(b)
         del beats[:-MAX_BEATS]
         self.recheck.discard(mid)
+        self.heard[mid] = time.monotonic()
         self.judge(mid)
         self.push(mid)
 
@@ -897,6 +926,17 @@ class App:
             i -= 1
         self.since[mid] = (beats[i]["at"], i > 0)
 
+    def stale(self, mid):
+        """Several checks missed: the last result no longer says anything."""
+        limit = 3 * self.monitors[mid]["interval"] + 120
+        return time.monotonic() - self.heard.get(mid, 0) > limit
+
+    def flag_stale(self):
+        with self.lock:
+            for mid, m in self.monitors.items():
+                if m["active"] and self.beats.get(mid) and self.stale(mid):
+                    self.push(mid)
+
     def status(self, mid):
         m = self.monitors.get(mid)
         if not m:
@@ -906,7 +946,7 @@ class App:
         if mid in self.ours and self.ours[mid][1] > time.time():
             return MAINTENANCE
         beats = self.beats.get(mid)
-        if mid in self.recheck or not beats:
+        if mid in self.recheck or not beats or self.stale(mid):
             return PENDING
         return beats[-1]["status"]
 
@@ -1003,6 +1043,7 @@ class App:
             n += 1
             try:
                 self.expire_maintenance()
+                self.flag_stale()
                 if n % 3 == 0:
                     self.check_certs()
             except ApiError:

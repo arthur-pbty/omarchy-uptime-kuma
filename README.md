@@ -74,6 +74,7 @@ omarchy-shell arthur-pbty.uptime-kuma toggle
 - The one-hour maintenance is a real maintenance window in Uptime Kuma. It is
   deleted once over, or when you end it. Windows created elsewhere are never
   touched.
+- A monitor whose checks stop arriving is shown as *Checking*, not as healthy.
 - When Uptime Kuma itself cannot be reached, the heart is crossed out and the
   panel keeps the last known state. There is no notification for that, since a
   laptop away from home would get it all the time.
@@ -91,7 +92,8 @@ omarchy-shell arthur-pbty.uptime-kuma toggle
   (address and username) and `~/.local/state/omarchy-uptime-kuma/state.json`
   (ids of ignored monitors and what was already notified).
 - The plugin only talks to the server you sign in to. Certificates are checked,
-  and plain `http://` is refused outside your own network.
+  and plain `http://` is refused when the address really reached is outside
+  your own network.
 - Everything the server sends is size-limited and validated, and shown as plain
   text.
 

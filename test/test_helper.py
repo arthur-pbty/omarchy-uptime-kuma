@@ -250,6 +250,59 @@ class Live(unittest.TestCase):
         self.cmd("endMaintenance", monitor=2)
         self.assertIn(["deleteMaintenance", 77], self.kuma.calls)
 
+    def test_plain_http_is_judged_on_the_address_reached(self):
+        real = k.local_ip
+        k.local_ip = lambda text: real(text) and text != "127.0.0.1"   # "localhost" now leads outside
+        try:
+            url = self.kuma.url.replace("127.0.0.1", "localhost")
+            self.assertEqual(self.login(server=url)["error"], "plainHttp")
+            self.assertEqual((self.kuma.calls, self.kuma.conns), ([], []))
+        finally:
+            k.local_ip = real
+
+    def test_a_trickle_does_not_keep_the_connection_alive(self):
+        self.ready()
+        old, k.MESSAGE_TIME = k.MESSAGE_TIME, 0.5
+        try:
+            conn = self.kuma.conns[0]
+            conn.sendall(struct.pack("!BBH", 0x81, 126, 60000))
+            end = time.time() + 3
+            while time.time() < end and self.c.of("session")[-1]["state"] == "ready":
+                try:
+                    conn.sendall(b" ")
+                except OSError:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(wait(lambda: "error" in [x["state"] for x in self.c.of("session")]))
+            self.assertLess(time.time(), end)
+        finally:
+            k.MESSAGE_TIME = old
+
+    def test_websocket_pings_alone_are_not_a_sign_of_life(self):
+        old, k.SILENCE = k.SILENCE, 0.6
+        try:
+            self.ready()
+            conn = self.kuma.conns[0]
+            for _ in range(30):
+                try:
+                    conn.sendall(b"\x89\x00")
+                except OSError:
+                    break
+                time.sleep(0.05)
+            self.assertIn("error", [x["state"] for x in self.c.of("session")])
+        finally:
+            k.SILENCE = old
+
+    def test_missed_checks_are_not_shown_as_healthy(self):
+        self.ready()
+        self.assertEqual(self.app.status(1), k.UP)
+        self.app.heard[1] -= 3 * 60 + 121
+        self.assertEqual(self.app.status(1), k.PENDING)
+        self.app.flag_stale()
+        self.assertTrue(wait(lambda: any(m["id"] == 1 and m["status"] == "pending" for x in self.c.of("monitors") + self.c.of("snapshot") for m in x["monitors"])))
+        self.kuma.emit("heartbeat", beat(1, monitorID=1))
+        self.assertTrue(wait(lambda: self.app.status(1) == k.UP))
+
     def test_certificates_warn_once_per_step(self):
         self.ready()
         def cert(days):
@@ -288,6 +341,12 @@ class Pure(unittest.TestCase):
             self.assertEqual(self.code(bad), "plainHttp")
         for bad in ("", "ftp://x", "https://u:p@x.org", "https://x.org/?a=1", "https://x.org\r\nX: y", "https://a b", "https://x:99999"):
             self.assertEqual(self.code(bad), "badUrl", bad)
+
+    def test_local_addresses(self):
+        for ip in ("192.168.1.4", "10.0.0.1", "127.0.0.1", "::1", "fd00::1", "fe80::1%eth0", "::ffff:192.168.1.4"):
+            self.assertTrue(k.local_ip(ip), ip)
+        for ip in ("8.8.8.8", "2606:4700::1111", "::ffff:8.8.8.8"):
+            self.assertFalse(k.local_ip(ip), ip)
 
     def test_links(self):
         self.assertEqual(k.web_link("https://u:p@example.org"), "")
