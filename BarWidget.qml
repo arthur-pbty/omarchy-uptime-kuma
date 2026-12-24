@@ -6,9 +6,9 @@ import qs.Commons as Commons
 import qs.Ui
 import "Kuma.js" as Kuma
 
-// Uptime Kuma in the bar. bin/uptime-kuma-daemon keeps the connection, the
-// session and the list of ignored outages; this file sends it JSON lines and
-// draws what it answers, so the shell never waits on the network.
+// Uptime Kuma or Vigie in the bar. bin/uptime-kuma-daemon keeps the connection,
+// the session and the list of ignored outages; this file sends it JSON lines
+// and draws what it answers, so the shell never waits on the network.
 BarWidget {
   id: root
   moduleName: "arthur-pbty.uptime-kuma"
@@ -42,6 +42,9 @@ BarWidget {
   property var outbox: []
   property int restarts: 0
   readonly property bool ready: session.state === "ready"
+  // The program at the other end, "This server" as long as nobody knows.
+  readonly property string product: Kuma.product(session) || strings.t("server")
+  readonly property bool vigie: session.kind === "vigie"
   // Lost connections keep showing the last state, marked as old.
   readonly property bool usable: ready || (known && (session.state === "error" || session.state === "connecting"))
   readonly property var counts: Kuma.counts(monitors)
@@ -118,6 +121,16 @@ BarWidget {
     return strings.t("dur." + d[1]).arg(Commons.I18n.formatNumber(d[0]))
   }
   function since(at) { return at ? strings.t("since").arg(duration(now - at)) : "" }
+  function touched(n) { return n > 0 ? strings.tn("touched", n).arg(Commons.I18n.formatNumber(n)) : "" }
+  function join(parts) { return parts.filter(function(x) { return x !== "" }).join(" · ") }
+  // Since when, and what it has to do with the other outages.
+  function story(m) {
+    var cause = Kuma.causeOf(monitors, m)
+    return join([since(m.since), cause ? strings.t("because").arg(cause.name) : touched(Kuma.touched(monitors, m))])
+  }
+  // Not up, and still asking for nothing.
+  function quiet(m) { return m.muted || m.status === "paused" || !!Kuma.causeOf(monitors, m) }
+  function problem(code) { return Kuma.fill(strings.t(Kuma.errorKey(code)), product) }
   function ms(v) { return v === null || v === undefined ? "" : strings.t("ms").arg(Commons.I18n.formatNumber(v < 10 ? Math.round(v * 10) / 10 : Math.round(v), v < 10 && v % 1 ? 1 : 0)) }
   function percent(v) {
     var p = Kuma.percent(v)
@@ -132,7 +145,7 @@ BarWidget {
   function summary() {
     var c = counts, parts = []
     if (c.up) parts.push(strings.tn("summary.up", c.up).arg(Commons.I18n.formatNumber(c.up)))
-    var more = ["muted", "pending", "maintenance", "paused"]
+    var more = ["dragged", "muted", "pending", "maintenance", "paused"]
     for (var i = 0; i < more.length; i++)
       if (c[more[i]]) parts.push(strings.tn("summary." + more[i], c[more[i]]).arg(Commons.I18n.formatNumber(c[more[i]])))
     return parts.join(" · ")
@@ -148,7 +161,7 @@ BarWidget {
     if (n > 5) names += " " + strings.tn("notify.more", n - 5).arg(Commons.I18n.formatNumber(n - 5))
     if (a.kind === "down")
       notifyUser("\u{F02D4}", true, one ? strings.t("notify.down").arg(name) : strings.tn("notify.downMany", n).arg(Commons.I18n.formatNumber(n)),
-                 one ? Kuma.plain(items[0].msg, 200) : names)
+                 join([one ? Kuma.plain(items[0].msg, 200) : names, touched(Kuma.num(a.touched, 0, 0, 1000))]))
     else if (a.kind === "up")
       notifyUser("\u{F05F6}", false, one ? strings.t("notify.up").arg(name) : strings.tn("notify.upMany", n).arg(Commons.I18n.formatNumber(n)),
                  one ? strings.t("notify.upBody").arg(duration(items[0].seconds)) : names)
@@ -159,7 +172,7 @@ BarWidget {
     }
   }
   function notifyUser(glyph, urgent, title, body) {
-    Quickshell.execDetached(["omarchy-notification-send", "--app-name", "Uptime Kuma", "-g", glyph,
+    Quickshell.execDetached(["omarchy-notification-send", "--app-name", product, "-g", glyph,
                              "-u", urgent ? "critical" : "normal", "-t", urgent ? "15000" : "8000", title, body])
   }
 
@@ -172,11 +185,11 @@ BarWidget {
     send(cmd, Object.assign({ monitor: m.id }, args || {}), function(ok, err) {
       var done = { mute: args && args.on === false ? "unmuted" : "muted", pause: "paused", resume: "resumed",
                    maintenance: "maintenance", endMaintenance: "endMaintenance" }[cmd]
-      say(ok ? strings.t("notice." + done) : strings.t(Kuma.errorKey(err)), !ok)
+      say(ok ? Kuma.fill(strings.t("notice." + done), product) : problem(err), !ok)
     })
   }
-  function toggleMute(m) { if (m.status === "down") act("mute", m, { on: !m.muted }) }
-  // What changes Uptime Kuma itself takes two clicks.
+  function toggleMute(m) { if (Kuma.ignorable(monitors, m)) act("mute", m, { on: !m.muted }) }
+  // What changes the server itself takes two clicks.
   property string armed: ""
   Timer { id: armTimer; interval: 4000; onTriggered: root.armed = "" }
   function twice(cmd, m, args) {
@@ -189,12 +202,12 @@ BarWidget {
     Quickshell.execDetached(["xdg-open", url])
     close()
   }
-  function openMonitor(m) { browse(m.link !== "" ? m.link : Kuma.dashboard(session.server, m.id)) }
+  function openMonitor(m) { browse(m.link !== "" ? m.link : Kuma.page(session, m.id)) }
   property bool refreshing: false
   function refresh() {
     if (refreshing) return
     refreshing = true
-    send("refresh", {}, function(ok, err) { refreshing = false; if (!ok) say(strings.t(Kuma.errorKey(err)), true) })
+    send("refresh", {}, function(ok, err) { refreshing = false; if (!ok) say(problem(err), true) })
   }
 
   // ---------------------------------------------------------------- list and detail
@@ -229,7 +242,7 @@ BarWidget {
       if (seq !== detailSeq) return           // the user moved on meanwhile
       detailBusy = false
       if (ok) detail = Kuma.parseDetail(data)
-      else say(strings.t(Kuma.errorKey(data)), true)
+      else say(problem(data), true)
     })
   }
   onDetailHoursChanged: loadDetail()
@@ -252,7 +265,7 @@ BarWidget {
       loginBusy = false
       loginCode = ""
       if (ok) { loginPassword = ""; loginNeedsCode = false; return }
-      loginError = strings.t(Kuma.errorKey(err))
+      loginError = problem(err)
       if (err === "needCode" || err === "badCode") loginNeedsCode = true
       else loginNeedsCode = false
     })
@@ -287,20 +300,20 @@ BarWidget {
     tooltipText: {
       if (root.session.state === "loggedOut") return strings.t("tooltip.loggedOut")
       var lines = []
-      if (!root.ready) lines.push(strings.t("tooltip.offline"))
+      if (!root.ready) lines.push(strings.t("tooltip.offline").arg(root.product))
       else if (root.healthy) lines.push(strings.t("tooltip.ok"))
       else {
-        var list = Kuma.sorted(root.monitors).filter(function(m) { return m.status === "down" && !m.muted })
+        var list = Kuma.broken(root.monitors)
         for (var i = 0; i < Math.min(6, list.length); i++) lines.push(strings.t("notify.down").arg(Kuma.plain(list[i].name, 60)))
         if (list.length > 6) lines.push(strings.tn("notify.more", list.length - 6).arg(list.length - 6))
       }
       var s = root.summary()
       if (root.usable && s !== "") lines.push(s)
-      lines.push(strings.t("tooltip.hint"))
+      lines.push(strings.t("tooltip.hint").arg(root.product))
       return lines.join("\n")
     }
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton && root.session.server !== "") root.browse(Kuma.dashboard(root.session.server, 0))
+      if (mouseButton === Qt.RightButton && root.session.server !== "") root.browse(Kuma.page(root.session, 0))
       else if (mouseButton === Qt.MiddleButton) root.refresh()
       else root.popupOpen = !root.popupOpen
     }
@@ -485,13 +498,13 @@ BarWidget {
           Label { text: "\u{F05F6}"; font.pixelSize: Style.font.icon * 1.6; color: root.accent }
           Column {
             width: loginBox.width - Style.space(50)
-            Label { text: strings.t("title"); font.pixelSize: Style.font.subtitle; font.bold: true }
+            Label { text: Kuma.product(root.session) || strings.t("login.title"); font.pixelSize: Style.font.subtitle; font.bold: true }
             Small {
               width: parent.width
               wrapMode: Text.WordWrap
               maximumLineCount: 3
               text: loginBox.waiting ? strings.t("login.connecting")
-                  : root.session.state === "error" || root.session.error === "expired" ? strings.t(Kuma.errorKey(root.session.error))
+                  : root.session.state === "error" || root.session.error === "expired" ? root.problem(root.session.error)
                   : strings.t("login.intro")
             }
           }
@@ -511,6 +524,7 @@ BarWidget {
         TextField {
           id: userField
           width: parent.width
+          placeholderText: strings.t("login.userHint")
           text: root.loginUser
           onTextEdited: root.loginUser = text
           onAccepted: passField.forceActiveFocus()
@@ -605,10 +619,11 @@ BarWidget {
             id: headActions
             anchors { right: parent.right; verticalCenter: parent.verticalCenter }
             Icon { glyph: "\u{F0450}"; tip: strings.t("action.refresh"); enabled: !root.refreshing; onClicked: root.refresh() }
-            Icon { glyph: "\u{F059F}"; tip: strings.t("action.kuma"); onClicked: root.browse(Kuma.dashboard(root.session.server, 0)) }
+            Icon { glyph: "\u{F059F}"; tip: strings.t("action.page").arg(root.product); onClicked: root.browse(Kuma.page(root.session, 0)) }
             Icon {
               glyph: "\u{F0343}"
-              tip: strings.t("action.logout").arg(Kuma.plain(root.session.user, 60)).arg(Kuma.plain(root.session.server, 100))
+              tip: root.session.user !== "" ? strings.t("action.logout").arg(Kuma.plain(root.session.user, 60)).arg(Kuma.plain(root.session.server, 100))
+                   : strings.t("action.signOut").arg(Kuma.plain(root.session.server, 100))
               onClicked: root.send("logout")
             }
           }
@@ -690,7 +705,7 @@ BarWidget {
             Beats {
               id: secStrip
               visible: row.isSection
-              slots: 20
+              slots: root.vigie ? 24 : 20
               marks: row.isSection ? row.modelData.strip : []
               anchors { right: secCount.left; rightMargin: Style.space(10); verticalCenter: parent.verticalCenter }
             }
@@ -726,7 +741,7 @@ BarWidget {
               id: dot
               visible: row.isMonitor
               status: row.m ? row.m.status : ""
-              hollow: !!row.m && (row.m.muted || row.m.status === "paused")
+              hollow: !!row.m && root.quiet(row.m)
               anchors { left: parent.left; leftMargin: row.modelData.nested ? Style.space(24) : Style.space(8); verticalCenter: parent.verticalCenter }
             }
             Column {
@@ -736,11 +751,11 @@ BarWidget {
               Small {
                 width: parent.width
                 visible: text !== ""
-                color: row.m && row.m.status === "down" && !row.m.muted ? root.urgent : root.dim
+                color: row.m && row.m.status === "down" && !root.quiet(row.m) ? root.urgent : root.dim
                 text: {
                   var m = row.m
                   if (!m) return ""
-                  if (m.status === "down") return [root.since(m.since), m.msg].filter(function(x) { return x !== "" }).join(" · ")
+                  if (m.status === "down") return root.join([root.story(m), Kuma.causeOf(root.monitors, m) ? "" : m.msg])
                   if (m.status === "maintenance") return strings.t("status.maintenance") + (m.maintUntil > root.now ? " " + strings.t("until").arg(root.clock(m.maintUntil)) : "")
                   if (m.status !== "up") return strings.t("status." + m.status)
                   return m.target
@@ -759,7 +774,7 @@ BarWidget {
                 anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                 Beats {
                   visible: !!row.m && row.m.status !== "paused"
-                  slots: 16
+                  slots: root.vigie ? 24 : 16
                   marks: row.m ? row.m.beats.map(function(b) { return b.status }) : []
                   anchors.verticalCenter: parent.verticalCenter
                 }
@@ -776,7 +791,7 @@ BarWidget {
                 visible: row.isMonitor && row.hot
                 anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                 Icon {
-                  visible: !!row.m && row.m.status === "down"
+                  visible: !!row.m && Kuma.ignorable(root.monitors, row.m)
                   glyph: row.m && row.m.muted ? "\u{F009C}" : "\u{F009B}"
                   tip: strings.t(row.m && row.m.muted ? "action.unmute" : "action.muteTip")
                   onClicked: root.toggleMute(row.m)
@@ -789,7 +804,7 @@ BarWidget {
           Small {
             anchors.centerIn: parent
             visible: list.count === 0
-            text: !root.known ? strings.t("state.loading") : strings.t(root.query !== "" ? "empty.search" : "empty.none")
+            text: !root.known ? strings.t("state.loading") : root.query !== "" ? strings.t("empty.search") : strings.t("empty.none").arg(root.product)
           }
         }
       }
@@ -828,12 +843,12 @@ BarWidget {
             spacing: Style.space(4)
             Row {
               spacing: Style.space(8)
-              Dot { status: one.m.status; hollow: one.m.muted || one.m.status === "paused"; anchors.verticalCenter: parent.verticalCenter }
+              Dot { status: one.m.status; hollow: root.quiet(one.m); anchors.verticalCenter: parent.verticalCenter }
               Label { text: strings.t("status." + one.m.status); color: one.m.status === "down" ? root.urgent : root.fg; font.bold: true }
               Small {
                 anchors.verticalCenter: parent.verticalCenter
                 text: one.m.status === "maintenance" && one.m.maintUntil > root.now ? strings.t("until").arg(root.clock(one.m.maintUntil))
-                    : one.m.status === "paused" ? "" : root.since(one.m.since)
+                    : one.m.status === "paused" ? "" : root.story(one.m)
               }
             }
             Small {
@@ -850,9 +865,9 @@ BarWidget {
             width: parent.width
             spacing: Style.space(6)
             enabled: root.ready
-            Chip { glyph: "\u{F03CC}"; label: strings.t(one.m.link !== "" ? "action.open" : "action.kuma"); onClicked: root.openMonitor(one.m) }
+            Chip { glyph: "\u{F03CC}"; label: one.m.link !== "" ? strings.t("action.open") : strings.t("action.page").arg(root.product); onClicked: root.openMonitor(one.m) }
             Chip {
-              visible: one.m.status === "down"
+              visible: Kuma.ignorable(root.monitors, one.m)
               glyph: one.m.muted ? "\u{F009C}" : "\u{F009B}"
               label: strings.t(one.m.muted ? "action.unmute" : "action.mute")
               onClicked: root.toggleMute(one.m)
@@ -866,7 +881,7 @@ BarWidget {
             }
             Chip {
               readonly property string cmd: one.m.maintUntil > 0 ? "endMaintenance" : "maintenance"
-              visible: one.m.status !== "paused" && (one.m.status !== "maintenance" || one.m.maintUntil > 0)
+              visible: !root.vigie && one.m.status !== "paused" && (one.m.status !== "maintenance" || one.m.maintUntil > 0)
               glyph: "\u{F05B7}"
               label: root.armed === cmd + one.m.id ? strings.t("action.confirm") : strings.t("action." + cmd)
               selected: root.armed === cmd + one.m.id
@@ -990,7 +1005,7 @@ BarWidget {
   }
 
   // `omarchy-shell arthur-pbty.uptime-kuma open` and friends. Nothing here
-  // changes Uptime Kuma: any program of the session can call it.
+  // changes anything on the server: any program of the session can call it.
   ShellIpc {
     target: "arthur-pbty.uptime-kuma"
     function open(): void { root.popupOpen = true }
@@ -1005,7 +1020,7 @@ BarWidget {
     function refresh(): void { root.refresh() }
     function status(): string {
       var c = root.counts
-      return root.session.state + " up=" + c.up + " down=" + c.down + " ignored=" + c.muted + " maintenance=" + c.maintenance + " paused=" + c.paused
+      return root.session.state + " up=" + c.up + " down=" + c.down + " ignored=" + c.muted + " maintenance=" + c.maintenance + " paused=" + c.paused + " affected=" + c.dragged
     }
   }
 }

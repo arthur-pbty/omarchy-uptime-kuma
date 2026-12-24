@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Uptime Kuma for Omarchy: one long-running helper per session.
+"""Uptime Kuma or Vigie for Omarchy: one long-running helper per session.
 
 The bar widget starts this once and talks to it over stdin/stdout with one
 JSON object per line. It keeps a single WebSocket to Uptime Kuma, the same
-Socket.IO interface its own web page uses, so every change arrives at once.
+Socket.IO interface its own web page uses, or a single request that Vigie
+answers when something changes. Either way, every change arrives at once.
 
   in:  {"id": 7, "cmd": "pause", "monitor": 3}
   out: {"type": "reply", "id": 7, "ok": true, "data": {...}}
@@ -12,7 +13,7 @@ Socket.IO interface its own web page uses, so every change arrives at once.
        {"type": "monitors", ...}   only the ones that changed
        {"type": "alert", ...}      something worth a notification (one bar only)
 
-Secrets: the password is sent once to Uptime Kuma and never stored. The
+Secrets: the password is sent once to the server and never stored. The
 session token it answers with lives in the desktop keyring (secret-tool),
 passed on stdin only. Monitor settings that can hold credentials (headers,
 bodies, basic auth, connection strings) are dropped as they arrive.
@@ -23,6 +24,7 @@ Only the Python standard library is used.
 import base64
 import collections
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -38,6 +40,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -59,6 +62,9 @@ CONNECT_TIMEOUT = 10
 CALL_TIMEOUT = 15
 SILENCE = 70                     # Uptime Kuma pings every 25 s
 MESSAGE_TIME = 30                # from the first byte of a message to its last
+MAX_ANSWER = 4 * 1024 * 1024     # one answer of Vigie, once unpacked
+HELD = 45                        # Vigie answers after 30 s when nothing changes
+PAUSE = 1                        # between two of these requests, however fast things change
 MAX_PENDING = 16
 MAINTENANCE_MARK = "Started from the Omarchy bar"
 CERT_STEPS = (30, 14, 7, 3, 1, 0)
@@ -185,6 +191,11 @@ def monitor_id(value):
     return None
 
 
+def records(value):
+    """The objects of a list, whatever was sent."""
+    return [d for d in value[:MAX_MONITORS] if isinstance(d, dict)] if isinstance(value, list) else []
+
+
 def parse_time(text):
     """Uptime Kuma sends UTC without saying so. Returns Unix seconds or 0."""
     t = s(text, 40).replace("T", " ").rstrip("Z")
@@ -267,7 +278,7 @@ def normalize_url(url):
     if port:
         netloc += ":%d" % port
     # People paste the address of the page they are on.
-    path = re.sub(r"/(dashboard|manage-status-page|maintenance|settings|status|list|add)(/.*)?$", "", parts.path).rstrip("/")
+    path = re.sub(r"/(dashboard|manage-status-page|maintenance|settings|status|list|add|sondes|reglages|login|statut)(/.*)?$", "", parts.path).rstrip("/")
     return "%s://%s%s" % (parts.scheme, netloc, path)
 
 
@@ -289,6 +300,15 @@ def dial(server):
         raise ApiError("tls" if isinstance(err, ssl.SSLError) else "unreachable")
 
 
+def hang_up(sock):
+    """End a connection another thread may be waiting on."""
+    if sock:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
 def web_link(url):
     """A monitor's address, only when it is safe to hand to a browser."""
     url = s(url, 1000)
@@ -301,6 +321,10 @@ def web_link(url):
     except ValueError:
         return ""
     return url
+
+
+def shown_link(link):
+    return re.sub(r"^https?://", "", link.split("?")[0]).rstrip("/")
 
 
 # ------------------------------------------------------------------ keyring
@@ -558,6 +582,9 @@ class Kuma:
     def switch(self, mid, on):
         self.do("resumeMonitor" if on else "pauseMonitor", mid)
 
+    def follow(self):
+        """Nothing to ask: it sends everything by itself."""
+
     def close(self):
         with self.calls_lock:
             if self.closed:
@@ -569,16 +596,207 @@ class Kuma:
             slot["event"].set()
         self.joined.set()
         self.greeted.set()
+        hang_up(self.sock)
         if self.sock:
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                self.sock.close()
-            except OSError:
-                pass
+            self.sock.close()
         self.on_close(self)
+
+
+# ------------------------------------------------------------------ Vigie
+
+class Web(http.client.HTTPConnection):
+    """JSON requests to the user's server, one at a time on one connection."""
+
+    def __init__(self, server, token="", limit=CALL_TIMEOUT):
+        parts = urllib.parse.urlsplit(server)
+        super().__init__(parts.netloc)
+        self.server = server
+        self.base = urllib.parse.quote(parts.path)
+        self.token = token
+        self.limit = limit
+        self.live = None             # the socket, even once http.client has let go of it
+        self.over = False
+
+    def connect(self):
+        self.sock = self.live = dial(self.server)
+        self.sock.settimeout(None)
+        if self.over:
+            self.close()
+            raise ApiError("unreachable")
+
+    def stop(self):
+        """From another thread: whatever is being waited for ends now."""
+        self.over = True
+        hang_up(self.live)
+
+    def exchange(self, method, path, body=None):
+        """The status, and the JSON that came with it or None."""
+        if self.sock is None:
+            self.connect()
+        headers = {"Accept-Encoding": "gzip", "User-Agent": APP}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body)
+        # One deadline for the whole exchange: a timeout per read would let a
+        # trickle of bytes last for ever.
+        sock, late = self.sock, threading.Event()
+        timer = threading.Timer(self.limit, lambda: (late.set(), hang_up(sock)))
+        timer.daemon = True
+        timer.start()
+        try:
+            self.request(method, self.base + path, body, headers)
+            res = self.getresponse()
+            data = res.read(MAX_ANSWER)          # cut there, it is no longer JSON
+            if late.is_set() or res.length and len(data) < MAX_ANSWER:
+                raise OSError("cut short")
+        except (OSError, ValueError, http.client.HTTPException):
+            self.close()
+            raise ApiError("timeout" if late.is_set() else "unreachable")
+        finally:
+            timer.cancel()
+        try:
+            if res.getheader("Content-Encoding") == "gzip":
+                data = zlib.decompressobj(31).decompress(data, MAX_ANSWER)
+            return res.status, json.loads(data)
+        except (ValueError, RecursionError, zlib.error):
+            return res.status, None
+
+    def ask(self, method, path, body=None, why=None):
+        """What the server answers when it accepts. `why` tells what its refusals mean."""
+        kept = self.sock is not None
+        try:
+            status, answer = self.exchange(method, path, body)
+        except ApiError:
+            # A connection kept since the last answer may have died in silence.
+            if not kept or self.over:
+                raise
+            status, answer = self.exchange(method, path, body)
+        told = isinstance(answer, dict)
+        if status == 204 or status == 200 and told:
+            return answer if told else {}
+        # A proxy answers in its own words for a server that is off.
+        if status in (502, 504) or status == 503 and not told:
+            raise ApiError("unreachable")
+        raise ApiError({401: "expired", **(why or {})}.get(status, "refused"), s(answer.get("erreur")) if told else "")
+
+
+class Vigie:
+    """One request at a time, that Vigie holds until something changes."""
+
+    fault = "unreachable"
+
+    def __init__(self, server, on_event, on_close):
+        self.server = server
+        self.on_event = on_event
+        self.on_close = on_close
+        self.web = Web(server, limit=HELD)
+        self.version = None          # of the last state received
+        self.order = threading.Lock()
+        self.closed = False
+
+    @staticmethod
+    def answers(server):
+        """Is this one Vigie? It refuses a request without a key in words of its own."""
+        web = Web(server)
+        web.connect()
+        try:
+            status, answer = web.exchange("GET", "/api/sondes")
+        except ApiError:
+            return False
+        finally:
+            web.close()
+        return status == 401 and isinstance(answer, dict) and "erreur" in answer
+
+    def once(self, method, path, body=None, why=None):
+        web = Web(self.server, self.web.token)
+        try:
+            return web.ask(method, path, body, why)
+        finally:
+            web.close()
+
+    def sign_in(self, user, password, code):
+        if not password:
+            raise ApiError("missing")
+        answer = self.once("POST", "/api/login", {"mot_de_passe": password},
+                           {401: "badPassword", 404: "tooOld", 429: "tooMany", 503: "noPassword"})
+        token = s(answer.get("jeton"), 4096)
+        if not re.match(r"^[\x21-\x7e]+$", token):
+            raise ApiError("refused")
+        self.come_back(token)
+        return token
+
+    def come_back(self, token):
+        self.web.token = token
+        self.look(self.web.ask)
+
+    def sign_out(self, token):
+        self.web.token = token
+        self.once("POST", "/api/logout")
+
+    def look(self, ask, known=None):
+        """The whole state: now, or as soon as it is no longer the one we know."""
+        state = ask("GET", "/api/direct" + ("" if known is None else "?version=%d" % known), None, {404: "tooOld", 503: "stopped"})
+        version = state.get("version")
+        if not isinstance(version, int) or not isinstance(state.get("sondes"), list):
+            raise ApiError("refused")
+        with self.order:
+            if known is None and self.version is not None and version < self.version:
+                return               # overtaken by the request that follows the changes
+            self.version = version
+            self.on_event(self, "direct", [state])
+
+    def refresh(self):
+        self.look(self.once)
+
+    def follow(self):
+        threading.Thread(target=self.follower, daemon=True).start()
+
+    def follower(self):
+        try:
+            while True:
+                time.sleep(PAUSE)
+                if self.closed:
+                    return
+                self.look(self.web.ask, self.version)
+        except ApiError as err:
+            self.fault = err.code
+        except Exception as err:  # never leave a dead thread behind a live session
+            log("follower stopped:", type(err).__name__)
+        self.close()
+
+    def detail(self, mid, hours):
+        d = self.once("GET", "/api/sondes/%d?periode=%s" % (mid, "mois" if hours == 720 else "jour"), None, {404: "noMonitor"})
+        now = int(time.time())
+        points, past = records(d.get("temps")), records(d.get("pannes"))
+        shares = d.get("disponibilites") if isinstance(d.get("disponibilites"), dict) else {}
+        self.on_event(self, "uptime", [mid, "720", shares.get("mois")])
+        if hours == 24:
+            pings = [num(p.get("moyenne")) for p in points]
+            self.on_event(self, "avgPing", [mid, sum(pings) / len(pings) if pings else None])
+        every = 0 if d.get("pause") else num(d.get("intervalle"))
+        since = max(num(d.get("cree_le"), hi=10 ** 11), num(d.get("repris_le"), hi=10 ** 11))
+        spans = [(int(num(p.get("debut"), hi=10 ** 11)), int(num(p.get("fin"), hi=10 ** 11)), p) for p in past]
+        return {"chart": vigie_chart(points, past, hours, now, every, since),
+                "outages": [{"at": a, "seconds": max(0, (b or now) - a), "ongoing": not b, "msg": s(p.get("raison"))}
+                            for a, b, p in spans if a]}
+
+    def switch(self, mid, on):
+        self.once("POST", "/api/sondes/%d/%s" % (mid, "reprendre" if on else "pause"), None, {404: "noMonitor"})
+
+    def do(self, *_):
+        """What only Uptime Kuma has: maintenance windows."""
+        raise ApiError("refused")
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.web.stop()
+            self.on_close(self)
+
+
+LINKS = {"kuma": Kuma, "vigie": Vigie}
 
 
 # ------------------------------------------------------------------ model
@@ -596,7 +814,7 @@ def clean_monitor(d):
     link = ""
     if kind in ("http", "keyword", "json-query", "real-browser"):
         link = web_link(d.get("url"))
-        target = re.sub(r"^https?://", "", link.split("?")[0]).rstrip("/")
+        target = shown_link(link)
     elif d.get("hostname"):
         target = s(d.get("hostname"), 200)
         if d.get("port") and kind not in ("ping", "dns"):
@@ -676,7 +894,68 @@ def shrink_chart(rows, hours, now, buckets=96):
              "ping": round(p / n, 1) if n else None} for u, d, p, n in cols]
 
 
-Account = collections.namedtuple("Account", "server user", defaults=("", ""))
+KINDS = {"mot-cle": "keyword", "signal": "push"}   # the others have the same name in both
+STATES = {"en-ligne": UP, "en-panne": DOWN}
+HALVES = (("p", DOWN), ("r", PENDING), ("b", UP))   # worst first
+
+
+def clean_probe(d, groups):
+    """clean_monitor for Vigie."""
+    mid = monitor_id(d.get("id"))
+    if mid is None:
+        return None
+    kind = s(d.get("genre"), 30)
+    web = kind in ("http", "mot-cle")
+    link = web_link(d.get("cible")) if web else ""
+    return {
+        "id": mid,
+        "name": s(d.get("nom"), 120) or "#%d" % mid,
+        "kind": KINDS.get(kind, kind),
+        "group": groups.get(monitor_id(d.get("groupe")), ""),
+        "tags": [],
+        "target": shown_link(link) if web else s(d.get("cible"), 200),
+        "link": link,
+        "active": d.get("pause") is not True,
+        "interval": int(num(d.get("intervalle"), 60, 1, 10 ** 7)),
+    }
+
+
+def hourly(band):
+    """Vigie's 48 half hours as 24 marks, each the worst of its two halves."""
+    pairs = [band[i:i + 2] for i in range(0, 48, 2)]
+    return [next((mark for letter, mark in HALVES if letter in pair), None) for pair in pairs]
+
+
+def vigie_chart(points, past, hours, now, every, since):
+    """Columns of two of Vigie's points each, cut on the clock as they are.
+    A new one waits ten minutes: Vigie writes its checks down a little later."""
+    width, count = (28800, 90) if hours == 720 else (1200, 72)
+    first = (now - 600) // width * width - (count - 1) * width
+    pings = [[] for _ in range(count)]
+    for p in points:
+        i = int((num(p.get("instant"), hi=10 ** 11) - first) // width)
+        if i >= 0:
+            pings[min(i, count - 1)].append(num(p.get("moyenne"), hi=10 ** 7))
+    spans = [(num(p.get("debut"), hi=10 ** 11), num(p.get("fin"), hi=10 ** 11) or now) for p in past]
+    cols = []
+    for i, found in enumerate(pings):
+        start = first + i * width
+        end = start + width if i < count - 1 else now
+        down = sum(max(0, min(end, b) - max(start, a)) for a, b in spans)
+        # Checks rarer than the columns leave some empty without anything being wrong.
+        known = found or down or every >= width and end > since
+        cols.append({"up": round(max(0, 1 - down / (end - start)), 4) if known else None,
+                     "ping": round(sum(found) / len(found), 1) if found else None})
+    return cols
+
+
+class Account(collections.namedtuple("Account", "server user kind", defaults=("", "", ""))):
+    """Where the user signs in, which program answers there once it has said so,
+    and the name of the token in the keyring."""
+
+    @property
+    def key(self):
+        return self.server, "vigie" if self.kind == "vigie" else self.user
 
 
 class App:
@@ -694,7 +973,7 @@ class App:
         self.login_lock = threading.Lock()
         self.options = {"notify": True, "settle": 10, "certDays": 14}
         self.reset_model()
-        self.load_state("")
+        self.load_state()
         self.push_timer = None
         self.dirty = set()
         self.full = False
@@ -710,19 +989,22 @@ class App:
         self.maintenances = {}
         self.recheck = set()
         self.heard = {}              # id -> when its last check reached us
+        self.marks = {}              # Vigie: id -> its last 24 hours
+        self.alarms = {}             # Vigie: id -> number of the alert it is part of
+        self.causes = {}             # Vigie: id -> the monitor whose outage explains its own
         self.have_list = False
 
     # --------------------------------------------------------- saved state
 
-    def load_state(self, server):
+    def load_state(self):
         data = read_json(STATE_FILE)
-        if data.get("server") != server:
+        if (data.get("server"), data.get("kind", "kuma")) != (self.account.server, self.account.kind):
             data = {}
 
         def table(name, lo=0, hi=10 ** 11):
             src = data.get(name) if isinstance(data.get(name), dict) else {}
             return {monitor_id(k): int(num(v, 0, lo, hi)) for k, v in list(src.items())[:MAX_MONITORS] if monitor_id(k)}
-        self.state_server = server
+        self.state_of = self.account
         self.muted = table("muted")          # id -> when it was ignored
         self.announced = table("announced")  # id -> when the outage we told about began
         self.certs = table("certs")          # id -> last step announced
@@ -734,8 +1016,8 @@ class App:
 
     def save_state(self):
         with self.lock:
-            data = {"server": self.state_server, "muted": self.muted, "announced": self.announced,
-                    "certs": self.certs, "maintenance": self.ours}
+            data = {"server": self.state_of.server, "kind": self.state_of.kind, "muted": self.muted,
+                    "announced": self.announced, "certs": self.certs, "maintenance": self.ours}
             text = json.dumps(data)
             try:
                 write_private(STATE_FILE, text)
@@ -754,14 +1036,21 @@ class App:
             msg = dict(type="session", **self.session)
         emit(msg)
 
-    def restore(self):
+    @staticmethod
+    def saved():
+        """The account of the last sign-in, if there is one."""
         cfg = read_json(CONFIG_FILE)
-        account, token, fault = Account(s(cfg.get("server"), 500), s(cfg.get("user"), 200)), "", ""
+        account = Account(s(cfg.get("server"), 500), s(cfg.get("user"), 200), "vigie" if cfg.get("kind") == "vigie" else "kuma")
+        return account if account.server else Account()
+
+    def restore(self):
+        account = self.saved()
+        token, fault = "", ""
         if account.server:
             try:
                 account = account._replace(server=normalize_url(account.server))
-                token = keyring_lookup(*account) if account.user else ""
-                fault = "expired" if account.user and not token else ""
+                token = keyring_lookup(*account.key) if account.key[1] else ""
+                fault = "expired" if account.key[1] and not token else ""
             except ApiError as err:
                 fault = err.code
         with self.lock:
@@ -769,19 +1058,22 @@ class App:
             if account.server and not fault:
                 self.generation += 1
                 gen = self.generation
-                self.load_state(account.server)
+                self.load_state()
         if fault or not account.server:
             self.set_session("error" if fault == "noKeyring" else "loggedOut", fault)
             return
         self.set_session("connecting")
         self.reconnect(gen)
 
-    def open_link(self):
+    def drop_link(self):
         with self.lock:
-            old, self.link = self.link, None
-        if old:
-            old.close()
-        link = Kuma(self.account.server, self.on_event, self.on_close)
+            link, self.link = self.link, None
+        if link:
+            link.close()
+
+    def open_link(self):
+        self.drop_link()
+        link = LINKS[self.account.kind](self.account.server, self.on_event, self.on_close)
         with self.lock:
             # Before connecting: a server without sign-in sends its lists at once.
             self.reset_model()
@@ -797,7 +1089,7 @@ class App:
             except ApiError as err:
                 self.lost(gen, err.code)
                 return
-            self.ready()
+            self.ready(gen)
 
     def lost(self, gen, code):
         """No link any more: try again later, unless the session itself is over."""
@@ -805,12 +1097,10 @@ class App:
         with self.lock:
             if gen != self.generation:
                 return
-            if over:
-                self.generation += 1
-            link, self.link = self.link, None
+            self.generation += 1     # told once, whoever notices it
+            gen = self.generation
             delay, self.backoff = self.backoff, min(60, self.backoff * 2)
-        if link:
-            link.close()
+        self.drop_link()
         self.set_session("loggedOut" if over else "error", code)
         if not over:
             t = threading.Timer(delay, self.reconnect, (gen,))
@@ -826,13 +1116,21 @@ class App:
         if state == "ready":
             self.lost(gen, link.fault)
 
-    def ready(self):
+    def ready(self, gen):
+        if gen != self.generation:
+            return
         self.backoff = 2
         self.set_session("ready")
         with self.lock:
+            link = self.link
             # Histories may have come before the monitors they belong to.
             for mid in self.monitors:
                 self.judge(mid)
+        if not link:
+            # Cut meanwhile: the keyring may have asked for its own password.
+            self.lost(gen, "unreachable")
+            return
+        link.follow()
         self.push(full=True)
         self.pool.submit(self.settle_in)
 
@@ -867,11 +1165,11 @@ class App:
     def e_monitorList(self, data=None, *_):
         if not isinstance(data, dict):
             return
-        new = {}
-        for d in list(data.values())[:MAX_MONITORS]:
-            m = clean_monitor(d)
-            if m:
-                new[m["id"]] = m
+        self.replace(m for m in map(clean_monitor, list(data.values())[:MAX_MONITORS]) if m)
+
+    def replace(self, monitors):
+        """The whole list: what is no longer in it is forgotten."""
+        new = {m["id"]: m for m in monitors}
         self.monitors = new
         self.have_list = True
         for table in (self.beats, self.since, self.stats, self.heard, self.downs, self.ups):
@@ -884,6 +1182,29 @@ class App:
                     t.pop(k, None)
             self.save_state()
         self.push(full=True)
+
+    def e_direct(self, state):
+        """Vigie: everything, each time something changes."""
+        groups = {monitor_id(g.get("id")): s(g.get("nom"), 60) for g in records(state.get("groupes"))}
+        probes = [(m, d) for m, d in ((clean_probe(d, groups), d) for d in records(state["sondes"])) if m]
+        self.alarms, self.causes = {}, {}
+        self.recheck.clear()
+        for m, d in probes:
+            mid, status = m["id"], STATES.get(s(d.get("etat"), 20), PENDING)
+            up = status == UP
+            # The last reason and the last length stay after they stopped being true.
+            self.beats[mid] = [{"status": status, "at": int(num(d.get("controle_le"), hi=10 ** 11)), "msg": "" if up else s(d.get("raison")),
+                                "ping": round(num(d.get("duree"), hi=10 ** 7), 1) if up and d.get("duree") is not None else None}]
+            self.since[mid] = (int(num(d.get("revenue_le" if up else "depuis"), hi=10 ** 11)), True)
+            self.heard[mid] = time.monotonic()
+            self.marks[mid] = hourly(s(d.get("bande"), 48))
+            self.alarms[mid] = monitor_id(d.get("alerte"))
+            self.causes[mid] = monitor_id(d.get("cause")) or 0
+            self.stat(mid, "up24", d.get("disponibilite"), 1, 5)
+            cert = d.get("certificat") if isinstance(d.get("certificat"), dict) else {}
+            self.stats[mid]["certEnd"] = int(num(cert.get("expire"), hi=10 ** 11))
+        self.replace(m for m, _ in probes)
+        self.plan_alerts()
 
     def e_updateMonitorIntoList(self, data=None, *_):
         if not isinstance(data, dict):
@@ -1006,6 +1327,9 @@ class App:
 
     def judge(self, mid):
         """Called on every beat: does this one need telling?"""
+        if self.account.kind == "vigie":
+            self.plan_alerts()
+            return
         beats = self.beats.get(mid)
         m = self.monitors.get(mid)
         if not beats or not m or m["kind"] == "group":
@@ -1029,10 +1353,10 @@ class App:
                 self.plan_alerts()
 
     def plan_alerts(self):
-        """Wait a moment, so that one broken router is one message."""
+        """Wait a moment, so that one broken router is one message. Vigie has waited already."""
         if self.alert_timer:
             return
-        self.alert_timer = threading.Timer(self.options["settle"], self.flush_alerts)
+        self.alert_timer = threading.Timer(0 if self.account.kind == "vigie" else self.options["settle"], self.flush_alerts)
         self.alert_timer.daemon = True
         self.alert_timer.start()
 
@@ -1044,24 +1368,47 @@ class App:
                     self.plan_alerts()
                 return
             now = int(time.time())
-            down = [i for i in self.downs if self.status(i) == DOWN and i not in self.muted]
-            up = [(i, sec) for i, sec in self.ups.items() if self.status(i) == UP]
-            self.downs, self.ups = {}, {}
+            if self.account.kind == "vigie":
+                down, up = self.told_by_vigie()
+            else:
+                down = [i for i in self.downs if self.status(i) == DOWN and i not in self.muted]
+                up = [(i, sec) for i, sec in self.ups.items() if self.status(i) == UP]
+                self.downs, self.ups = {}, {}
             for i in down:
                 self.announced[i] = self.since.get(i, (now, True))[0] or now
             if down:
                 self.save_state()
             msgs = []
-            if down:
-                msgs.append({"type": "alert", "kind": "down", "items": [
-                    {"name": self.monitors[i]["name"], "msg": self.beats[i][-1]["msg"]} for i in down[:50]],
-                    "count": len(down)})
             if up:
                 msgs.append({"type": "alert", "kind": "up", "items": [
                     {"name": self.monitors[i]["name"], "seconds": sec} for i, sec in up[:50]], "count": len(up)})
+            if down:
+                msgs.append({"type": "alert", "kind": "down", "items": [
+                    {"name": self.monitors[i]["name"], "msg": self.beats[i][-1]["msg"]} for i in down[:50]],
+                    "count": len(down), "touched": sum(cause in down for cause in self.causes.values())})
             notify = self.options["notify"]
         for m in msgs if notify else []:
             HUB.first(m)
+
+    def told_by_vigie(self):
+        """Vigie decides what deserves a message, and when. Every outage it has
+        told is part of an alert, until it has told that it is over; those that
+        another one explains join its alert, and only that one is told here."""
+        up, dropped = [], False
+        for mid in [*self.announced, *self.muted]:
+            status = self.status(mid)
+            if self.alarms.get(mid) or status not in (UP, "paused"):
+                continue
+            began = self.announced.pop(mid, 0) or self.muted.pop(mid, 0)
+            dropped = True
+            if status == UP:
+                up.append((mid, max(0, (self.since[mid][0] or int(time.time())) - began)))
+        if dropped:
+            self.save_state()
+        known = {self.alarms.get(mid) for mid in [*self.announced, *self.muted]}
+        down = [mid for mid, alarm in self.alarms.items()
+                if alarm and alarm not in known and not self.causes[mid] and self.status(mid) == DOWN]
+        return down, up
 
     def check_certs(self):
         with self.lock:
@@ -1111,12 +1458,12 @@ class App:
         last = beats[-1] if beats else None
         st = self.stats.get(mid, {})
         status = self.status(mid)
+        marks = [[mark, None] for mark in self.marks[mid]] if mid in self.marks else [[b["status"], b["ping"]] for b in beats[-SHOWN_BEATS:]]
         return dict(m, status={DOWN: "down", UP: "up", PENDING: "pending", MAINTENANCE: "maintenance"}.get(status, status),
                     since=self.since.get(mid, (0, False))[0], at=last["at"] if last else 0,
                     msg=last["msg"] if last else "", ping=last["ping"] if last else None,
                     avgPing=st.get("avgPing"), up24=st.get("up24"), up30=st.get("up30"), certEnd=st.get("certEnd", 0),
-                    muted=mid in self.muted, maintUntil=self.ours.get(mid, [0, 0])[1],
-                    beats=[[b["status"], b["ping"]] for b in beats[-SHOWN_BEATS:]])
+                    muted=mid in self.muted, maintUntil=self.ours.get(mid, [0, 0])[1], cause=self.causes.get(mid, 0), beats=marks)
 
     def snapshot(self):
         with self.lock:
@@ -1202,48 +1549,70 @@ class App:
 
     def c_login(self, msg):
         account = Account(normalize_url(msg.get("server")), s(msg.get("user"), 200).strip())
-        password, code = msg.get("password"), s(msg.get("code"), 12).strip()
-        if account.user and (not isinstance(password, str) or not password):
+        password = msg.get("password") if isinstance(msg.get("password"), str) else ""
+        if account.user and not password:
             raise ApiError("missing")
         with self.login_lock:
+            self.drop_link()
             with self.lock:
                 self.generation += 1
+                gen = self.generation
                 self.account = account
-                self.load_state(account.server)
             self.set_session("connecting")
+            token = ""
             try:
-                self.token = self.open_link().sign_in(account.user, password, code)
-                if self.token:
-                    keyring_store(*account, self.token)
+                if Vigie.answers(account.server):
+                    account = Account(account.server, kind="vigie")
+                else:
+                    account = account._replace(kind="kuma")
+                with self.lock:
+                    self.account = account
+                    self.load_state()
+                token = self.open_link().sign_in(account.user, password, s(msg.get("code"), 12).strip())
+                if token:
+                    keyring_store(*account.key, token)
+                old = self.saved()
+                if old.key[1] and old.key != account.key:
+                    keyring_clear(*old.key)      # it would sleep there for ever
                 write_private(CONFIG_FILE, json.dumps(account._asdict(), indent=2) + "\n")
             except ApiError as err:
-                with self.lock:
-                    link, self.link = self.link, None
-                if link:
-                    link.close()
+                self.drop_link()
+                if err.code in ("notKuma", "unreachable", "timeout"):
+                    self.account = account._replace(kind="")   # that was only a guess
                 self.set_session("loggedOut", err.code)
+                self.leave(account, token)
                 raise
-            self.ready()
+            self.token = token
+            self.ready(gen)
         return {}
+
+    def leave(self, account, token):
+        """End the session there too, where that exists."""
+        if account.kind == "vigie" and token:
+            try:
+                Vigie(account.server, None, None).sign_out(token)
+            except ApiError:
+                pass                 # it ends by itself after a month without use
 
     def c_logout(self, msg):
         with self.lock:
             self.generation += 1
-            account, self.account = self.account, Account()
+            account, token = self.account, self.token
+            self.account, self.token = Account(), ""
             link, self.link = self.link, None
-            self.token = ""
             self.reset_model()
             self.downs, self.ups = {}, {}
         if link:
             link.close()
-        if account.user:
-            keyring_clear(*account)
+        if account.key[1]:
+            keyring_clear(*account.key)
         try:
             os.unlink(CONFIG_FILE)
         except OSError:
             pass
         self.set_session("loggedOut")
         self.push(full=True)
+        self.leave(account, token)
         return {}
 
     def c_refresh(self, msg):
@@ -1294,6 +1663,7 @@ class App:
             for t in (self.muted, self.announced, self.downs, self.ups):
                 t.pop(mid, None)
             self.save_state()
+            self.show_active(mid, False)
         return {}
 
     def c_resume(self, msg):
@@ -1301,8 +1671,14 @@ class App:
         link.switch(mid, True)
         with self.lock:
             self.recheck.add(mid)
-        self.push(mid)
+            self.show_active(mid, True)
         return {}
+
+    def show_active(self, mid, on):
+        """At once: the server will say so too, a little later."""
+        if mid in self.monitors:
+            self.monitors[mid]["active"] = on
+            self.push(mid)
 
     # A maintenance window is a real one in Uptime Kuma, so its own
     # notifications stay quiet too. It carries a mark, and only windows with

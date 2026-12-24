@@ -2,17 +2,17 @@
   "schemaVersion": 1,
   "id": "arthur-pbty.uptime-kuma",
   "name": "Uptime Kuma Control",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Arthur Puechberty",
   "license": "MIT",
-  "description": "Watch and steer Uptime Kuma from the bar: live status, grouped desktop notifications, ignore a known outage until it recovers, pause, one-click maintenance, response charts and past outages. Session token in the keyring.",
+  "description": "Watch and steer Uptime Kuma, or Vigie, from the bar: live status, grouped desktop notifications, ignore a known outage until it recovers, pause, one-click maintenance, response charts and past outages. Session token in the keyring.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
   "barWidget": {
     "displayName": "Uptime Kuma Control",
-    "description": "How many monitors answer, red when one is down. Left click: monitors. Right click: open Uptime Kuma. Middle click: refresh.",
+    "description": "How many monitors answer, red when one is down. Left click: monitors. Right click: open its page. Middle click: refresh.",
     "category": "Network",
-    "aliases": ["uptime", "kuma", "monitoring", "status", "surveillance"],
+    "aliases": ["uptime", "kuma", "vigie", "monitoring", "status", "surveillance"],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
@@ -26,9 +26,9 @@
     "schema": [
       { "key": "barLabel", "type": "enum", "label": "Text next to the icon", "description": "count: monitors that answer (39/40). problems: only the number of outages.", "options": ["count", "problems", "none"], "defaultValue": "count" },
       { "key": "hideWhenHealthy", "type": "enum", "label": "Hide when everything answers", "options": ["On", "Off"], "defaultValue": "Off" },
-      { "key": "groupBy", "type": "enum", "label": "Sort monitors by", "description": "auto uses your Uptime Kuma groups, else your tags, else the kind of monitor.", "options": ["auto", "group", "tag", "type", "none"], "defaultValue": "auto" },
+      { "key": "groupBy", "type": "enum", "label": "Sort monitors by", "description": "auto uses the groups of your server, else your tags, else the kind of monitor.", "options": ["auto", "group", "tag", "type", "none"], "defaultValue": "auto" },
       { "key": "notifications", "type": "enum", "label": "Notifications", "description": "Outages, recoveries and certificates about to expire.", "options": ["On", "Off"], "defaultValue": "On" },
-      { "key": "settleSec", "type": "integer", "label": "Wait before notifying (seconds)", "description": "Outages that start together become one notification, and one that is over by then stays silent.", "min": 0, "max": 600, "step": 5, "defaultValue": 10 },
+      { "key": "settleSec", "type": "integer", "label": "Wait before notifying (seconds)", "description": "Outages that start together become one notification, and one that is over by then stays silent. Not used with Vigie, which groups them itself.", "min": 0, "max": 600, "step": 5, "defaultValue": 10 },
       { "key": "certDays", "type": "integer", "label": "Certificate warning (days)", "description": "0 turns it off.", "min": 0, "max": 90, "step": 1, "defaultValue": 14 }
     ]
   },

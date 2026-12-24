@@ -1,7 +1,7 @@
 .pragma library
 
-// Pure helpers for the Uptime Kuma bar plugin. No QML types here, so
-// test/run.js can load this file in Node and check it.
+// Pure helpers for the bar plugin that reads Uptime Kuma or Vigie. No QML
+// types here, so test/run.js can load this file in Node and check it.
 
 var STATUSES = ["up", "down", "pending", "maintenance", "paused"]
 var NETWORK = ["ping", "port", "dns", "tailscale-ping", "snmp", "radius", "globalping"]
@@ -29,19 +29,30 @@ function webLink(v) {
          && v.indexOf("\\") < 0 && !/^https?:\/\/[^\/?#]*@/i.test(v) ? v : ""
 }
 
-function dashboard(server, id) {
-  var base = webLink(server)
+var PRODUCTS = { kuma: "Uptime Kuma", vigie: "Vigie" }
+
+// "" as long as nobody knows what answers at this address.
+function product(session) { return PRODUCTS[session.kind] || "" }
+
+// For texts that may or may not name the server: .arg() warns about the others.
+function fill(text, name) { return String(text).split("%1").join(name) }
+
+// The server's own page, or the one of a monitor.
+function page(session, id) {
+  var base = webLink(session.server).replace(/\/+$/, "")
   if (!base) return ""
-  var n = num(id, 0, 0, 1e9)
-  return base.replace(/\/+$/, "") + (n >= 1 && Math.floor(n) === n ? "/dashboard/" + n : "/dashboard")
+  var n = num(id, 0, 0, 1e9), one = n >= 1 && Math.floor(n) === n
+  if (session.kind === "vigie") return base + (one ? "/sondes/" + n : "/")
+  return base + (one ? "/dashboard/" + n : "/dashboard")
 }
 
-function emptySession() { return { state: "starting", server: "", user: "", error: "" } }
+function emptySession() { return { state: "starting", server: "", user: "", kind: "", error: "" } }
 
 function parseSession(d) {
   var states = ["starting", "connecting", "ready", "error", "loggedOut"]
   if (!d || typeof d !== "object" || states.indexOf(d.state) < 0) return emptySession()
-  return { state: d.state, server: str(d.server, 500), user: str(d.user, 200), error: str(d.error, 40) }
+  return { state: d.state, server: str(d.server, 500), user: str(d.user, 200), kind: PRODUCTS[str(d.kind, 10)] ? str(d.kind, 10) : "",
+           error: str(d.error, 40) }
 }
 
 function parseMonitor(d) {
@@ -51,7 +62,7 @@ function parseMonitor(d) {
   var beats = []
   var src = Array.isArray(d.beats) ? d.beats.slice(-40) : []
   for (var i = 0; i < src.length; i++)
-    if (Array.isArray(src[i])) beats.push({ status: num(src[i][0], 2, 0, 3), ping: num(src[i][1], null, 0, 1e7) })
+    if (Array.isArray(src[i])) beats.push({ status: src[i][0] === null ? null : num(src[i][0], 2, 0, 3), ping: num(src[i][1], null, 0, 1e7) })
   var tags = []
   src = Array.isArray(d.tags) ? d.tags.slice(0, 20) : []
   for (i = 0; i < src.length; i++) tags.push(str(src[i], 130))
@@ -62,7 +73,7 @@ function parseMonitor(d) {
     since: num(d.since, 0, 0, 1e11), at: num(d.at, 0, 0, 1e11), msg: str(d.msg, 300),
     ping: num(d.ping, null, 0, 1e7), avgPing: num(d.avgPing, null, 0, 1e7),
     up24: num(d.up24, null, 0, 1), up30: num(d.up30, null, 0, 1), certEnd: num(d.certEnd, 0, 0, 1e11),
-    muted: d.muted === true, maintUntil: num(d.maintUntil, 0, 0, 1e11), beats: beats
+    muted: d.muted === true, maintUntil: num(d.maintUntil, 0, 0, 1e11), cause: num(d.cause, 0, 0, 1e9), beats: beats
   }
 }
 
@@ -83,13 +94,33 @@ function sorted(map) {
   return out
 }
 
+// Vigie: the monitor whose outage explains this one's. It has to be down and
+// explained by nothing itself, so that an outage never vanishes from the list.
+function causeOf(map, m) {
+  var c = m.status === "down" && m.cause ? map[m.cause] : null
+  return c && c.status === "down" && !c.cause ? c : null
+}
+function touched(map, m) {
+  var n = 0
+  for (var k in map) {
+    var c = causeOf(map, map[k])
+    if (c && c.id === m.id) n++
+  }
+  return n
+}
+function downAs(map, m) { return m.muted ? "muted" : causeOf(map, m) ? "dragged" : "down" }
+function ignorable(map, m) { return m.status === "down" && downAs(map, m) !== "dragged" }
+
+// What needs someone.
+function broken(map) { return sorted(map).filter(function(m) { return m.status === "down" && downAs(map, m) === "down" }) }
+
 function counts(map) {
-  var c = { total: 0, up: 0, down: 0, muted: 0, pending: 0, maintenance: 0, paused: 0 }
+  var c = { total: 0, up: 0, down: 0, dragged: 0, muted: 0, pending: 0, maintenance: 0, paused: 0 }
   var l = sorted(map)
   for (var i = 0; i < l.length; i++) {
     if (l[i].status === "paused") { c.paused++; continue }
     c.total++
-    if (l[i].status === "down") c[l[i].muted ? "muted" : "down"]++
+    if (l[i].status === "down") c[downAs(map, l[i])]++
     else c[l[i].status]++
   }
   return c
@@ -154,14 +185,13 @@ function rows(map, opt) {
     for (i = 0; i < list.length; i++) out.push({ kind: "monitor", key: "q" + list[i].id, m: list[i] })
     return out
   }
-  var down = list.filter(function(m) { return m.status === "down" && !m.muted })
   var muted = list.filter(function(m) { return m.status === "down" && m.muted })
   function block(label, items) {
     if (!items.length) return
     out.push({ kind: "label", key: label, label: label, count: items.length })
     for (var j = 0; j < items.length; j++) out.push({ kind: "monitor", key: label + items[j].id, m: items[j], pinned: true })
   }
-  block("down", down)
+  block("down", broken(map))
   block("muted", muted)
   var mode = groupMode(opt.groupBy, list)
   var names = [], by = {}
@@ -180,12 +210,12 @@ function rows(map, opt) {
   if (out.length) out.push({ kind: "label", key: "all", label: "all", count: list.length })
   for (i = 0; i < names.length; i++) {
     var items = by[names[i]], open = !!(opt.open && opt.open[names[i]])
-    var c = { up: 0, down: 0, muted: 0, total: 0 }
+    var c = { up: 0, down: 0, dragged: 0, muted: 0, total: 0 }
     for (var j = 0; j < items.length; j++) {
       if (items[j].status === "paused") continue
       c.total++
       if (items[j].status === "up") c.up++
-      if (items[j].status === "down") c[items[j].muted ? "muted" : "down"]++
+      if (items[j].status === "down") c[downAs(map, items[j])]++
     }
     out.push({ kind: "section", key: "s" + names[i], name: names[i], open: open, counts: c,
                strip: strip(items, 30), up24: average(items, "up24"), ping: average(items, "ping") })
@@ -242,11 +272,13 @@ function parseDetail(d) {
 }
 
 var ERRORS = ["auth", "badCode", "needCode", "badUrl", "plainHttp", "missing", "unreachable", "timeout", "tls", "notKuma",
-              "noKeyring", "expired", "refused", "busy", "notDown", "notOurs", "noMonitor", "loggedOut"]
+              "noKeyring", "expired", "refused", "busy", "notDown", "notOurs", "noMonitor", "loggedOut",
+              "badPassword", "tooMany", "noPassword", "tooOld", "stopped"]
 function errorKey(code) { return "error." + (ERRORS.indexOf(code) >= 0 ? code : "internal") }
 
 if (typeof module !== "undefined") module.exports = {
-  str: str, plain: plain, num: num, webLink: webLink, dashboard: dashboard, emptySession: emptySession, parseSession: parseSession,
-  parseMonitor: parseMonitor, merge: merge, sorted: sorted, counts: counts, barLabel: barLabel, rows: rows, strip: strip,
+  str: str, plain: plain, num: num, webLink: webLink, product: product, fill: fill, page: page, emptySession: emptySession,
+  parseSession: parseSession, parseMonitor: parseMonitor, merge: merge, sorted: sorted, causeOf: causeOf, touched: touched,
+  ignorable: ignorable, broken: broken, counts: counts, barLabel: barLabel, rows: rows, strip: strip,
   moveCursor: moveCursor, duration: duration, percent: percent, parseDetail: parseDetail, errorKey: errorKey, ERRORS: ERRORS
 }
