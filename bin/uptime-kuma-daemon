@@ -21,6 +21,7 @@ Only the Python standard library is used.
 """
 
 import base64
+import collections
 import hashlib
 import ipaddress
 import json
@@ -233,8 +234,8 @@ def local_ip(text):
 def local_host(host):
     """Does this look like the user's own network, where plain http is usual?
 
-    Only a first answer, for a clear message: Link.connect checks the address
-    really reached, since any name can resolve to a machine on the Internet.
+    Only a first answer, for a clear message: dial() checks the address really
+    reached, since any name can resolve to a machine on the Internet.
     """
     try:
         return local_ip(host)
@@ -270,6 +271,24 @@ def normalize_url(url):
     return "%s://%s%s" % (parts.scheme, netloc, path)
 
 
+def dial(server):
+    """A socket to the user's own server, encrypted unless it is on their network."""
+    parts = urllib.parse.urlsplit(server)
+    tls = parts.scheme == "https"
+    sock = None
+    try:
+        sock = socket.create_connection((parts.hostname, parts.port or (443 if tls else 80)), timeout=CONNECT_TIMEOUT)
+        if not tls and not local_ip(sock.getpeername()[0]):
+            raise ApiError("plainHttp")   # nothing has been sent yet
+        return ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname) if tls else sock
+    except (OSError, UnicodeError, ApiError) as err:
+        if sock:
+            sock.close()
+        if isinstance(err, ApiError):
+            raise
+        raise ApiError("tls" if isinstance(err, ssl.SSLError) else "unreachable")
+
+
 def web_link(url):
     """A monitor's address, only when it is safe to hand to a browser."""
     url = s(url, 1000)
@@ -302,7 +321,7 @@ def keyring_lookup(server, user):
 
 
 def keyring_store(server, user, token):
-    out = secret_tool(["store", "--label=Uptime Kuma session (%s@%s)" % (user, server),
+    out = secret_tool(["store", "--label=Uptime Kuma Control session (%s@%s)" % (user, server),
                        "service", SECRET_SERVICE, "server", server, "username", user], token.encode("utf-8"))
     if out.returncode != 0:
         raise ApiError("noKeyring")
@@ -312,10 +331,12 @@ def keyring_clear(server, user):
     secret_tool(["clear", "service", SECRET_SERVICE, "server", server, "username", user])
 
 
-# ------------------------------------------------------------------ websocket
+# ------------------------------------------------------------------ Uptime Kuma
 
-class Link:
+class Kuma:
     """One Socket.IO session over one WebSocket."""
+
+    fault = "unreachable"            # why a link that worked is gone
 
     def __init__(self, server, on_event, on_close):
         self.server = server
@@ -335,16 +356,8 @@ class Link:
 
     def connect(self):
         parts = urllib.parse.urlsplit(self.server)
-        tls = parts.scheme == "https"
-        host, port = parts.hostname, parts.port or (443 if tls else 80)
         try:
-            sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
-            self.sock = sock
-            if not tls and not local_ip(sock.getpeername()[0]):
-                raise ApiError("plainHttp")   # nothing has been sent yet
-            if tls:
-                self.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-            self.sock.settimeout(CONNECT_TIMEOUT)
+            self.sock = dial(self.server)
             key = base64.b64encode(secrets.token_bytes(16)).decode()
             self.sock.sendall((
                 "GET %s/socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: %s\r\n"
@@ -360,9 +373,6 @@ class Link:
                 if not chunk:
                     raise ApiError("notKuma")
                 head += chunk
-        except ssl.SSLError:
-            self.close()
-            raise ApiError("tls")
         except (OSError, UnicodeError):
             self.close()
             raise ApiError("unreachable")
@@ -504,6 +514,50 @@ class Link:
         first = slot["answer"][0] if slot["answer"] else None
         return first if isinstance(first, dict) else {}
 
+    def do(self, event, *args):
+        """A call that must succeed."""
+        answer = self.call(event, *args)
+        if answer.get("ok") is not True:
+            raise ApiError("refused", s(answer.get("msg")))
+        return answer
+
+    def sign_in(self, user, password, code):
+        """Returns the session token, "" when the server has no sign-in."""
+        self.connect()
+        if not user:
+            if not self.auto_login.is_set():
+                raise ApiError("missing")
+            return ""
+        answer = self.call("login", {"username": user, "password": password, "token": code})
+        if answer.get("tokenRequired"):
+            raise ApiError("needCode")
+        if answer.get("ok") is not True:
+            why = s(answer.get("msg"), 100)
+            raise ApiError("badCode" if why == "authInvalidToken" else
+                           "auth" if why == "authIncorrectCreds" else "refused", why)
+        token = s(answer.get("token"), 4096)
+        if not token:
+            raise ApiError("refused")
+        return token
+
+    def come_back(self, token):
+        self.connect()
+        known = self.call("loginByToken", token).get("ok") is True if token else self.auto_login.is_set()
+        if not known:
+            raise ApiError("expired")
+
+    def refresh(self):
+        self.do("getMonitorList")
+
+    def detail(self, mid, hours):
+        now = int(time.time())
+        chart = self.do("getMonitorChartData", mid, hours).get("data")
+        rows = self.do("monitorImportantHeartbeatListPaged", mid, 0, 60).get("data")
+        return {"chart": shrink_chart(chart, hours, now), "outages": outages(rows if isinstance(rows, list) else [], now)}
+
+    def switch(self, mid, on):
+        self.do("resumeMonitor" if on else "pauseMonitor", mid)
+
     def close(self):
         with self.calls_lock:
             if self.closed:
@@ -622,10 +676,14 @@ def shrink_chart(rows, hours, now, buckets=96):
              "ping": round(p / n, 1) if n else None} for u, d, p, n in cols]
 
 
+Account = collections.namedtuple("Account", "server user", defaults=("", ""))
+
+
 class App:
     def __init__(self):
         self.lock = threading.RLock()
-        self.session = {"state": "starting", "server": "", "user": "", "error": ""}
+        self.account = Account()
+        self.session = dict(self.account._asdict(), state="starting", error="")
         self.link = None
         self.token = ""
         self.generation = 0          # a new sign-in or sign-out retires older retries
@@ -690,93 +748,87 @@ class App:
         threading.Thread(target=self.ticker, daemon=True).start()
         self.pool.submit(self.restore)
 
-    def set_session(self, state, server, user, error=""):
+    def set_session(self, state, error=""):
         with self.lock:
-            self.session = {"state": state, "server": server, "user": user, "error": error}
+            self.session = dict(self.account._asdict(), state=state, error=error)
             msg = dict(type="session", **self.session)
         emit(msg)
 
     def restore(self):
         cfg = read_json(CONFIG_FILE)
-        server, user = s(cfg.get("server"), 500), s(cfg.get("user"), 200)
-        if not server:
-            self.set_session("loggedOut", "", "")
-            return
-        try:
-            server = normalize_url(server)
-            token = keyring_lookup(server, user) if user else ""
-        except ApiError as err:
-            self.set_session("loggedOut" if err.code != "noKeyring" else "error", server, user, err.code)
-            return
-        if user and not token:
-            self.set_session("loggedOut", server, user, "expired")
-            return
+        account, token, fault = Account(s(cfg.get("server"), 500), s(cfg.get("user"), 200)), "", ""
+        if account.server:
+            try:
+                account = account._replace(server=normalize_url(account.server))
+                token = keyring_lookup(*account) if account.user else ""
+                fault = "expired" if account.user and not token else ""
+            except ApiError as err:
+                fault = err.code
         with self.lock:
-            self.generation += 1
-            gen = self.generation
-            self.token = token
-            self.load_state(server)
-        self.set_session("connecting", server, user)
-        self.reconnect(gen, server, user)
+            self.account, self.token = account, token
+            if account.server and not fault:
+                self.generation += 1
+                gen = self.generation
+                self.load_state(account.server)
+        if fault or not account.server:
+            self.set_session("error" if fault == "noKeyring" else "loggedOut", fault)
+            return
+        self.set_session("connecting")
+        self.reconnect(gen)
 
-    def open_link(self, server):
+    def open_link(self):
         with self.lock:
             old, self.link = self.link, None
         if old:
             old.close()
-        link = Link(server, self.on_event, self.on_close)
+        link = Kuma(self.account.server, self.on_event, self.on_close)
         with self.lock:
             # Before connecting: a server without sign-in sends its lists at once.
             self.reset_model()
             self.link = link
-        link.connect()
         return link
 
-    def reconnect(self, gen, server, user):
+    def reconnect(self, gen):
         with self.login_lock:
             if gen != self.generation:
                 return
             try:
-                link = self.open_link(server)
-                if user:
-                    answer = link.call("loginByToken", self.token)
-                    if answer.get("ok") is not True:
-                        with self.lock:
-                            self.generation += 1
-                            self.link = None
-                        link.close()
-                        self.set_session("loggedOut", server, user, "expired")
-                        return
-                elif not link.auto_login.is_set():
-                    link.close()
-                    self.set_session("loggedOut", server, user, "expired")
-                    return
-                self.backoff = 2
-                self.ready(server, user)
+                self.open_link().come_back(self.token)
             except ApiError as err:
-                self.lost(gen, server, user, err.code)
+                self.lost(gen, err.code)
+                return
+            self.ready()
 
-    def lost(self, gen, server, user, code):
+    def lost(self, gen, code):
+        """No link any more: try again later, unless the session itself is over."""
+        over = code == "expired"
         with self.lock:
             if gen != self.generation:
                 return
+            if over:
+                self.generation += 1
+            link, self.link = self.link, None
             delay, self.backoff = self.backoff, min(60, self.backoff * 2)
-        self.set_session("error", server, user, code)
-        t = threading.Timer(delay, self.reconnect, (gen, server, user))
-        t.daemon = True
-        t.start()
+        if link:
+            link.close()
+        self.set_session("loggedOut" if over else "error", code)
+        if not over:
+            t = threading.Timer(delay, self.reconnect, (gen,))
+            t.daemon = True
+            t.start()
 
     def on_close(self, link):
         with self.lock:
             if link is not self.link:
                 return
             self.link = None
-            gen, ses = self.generation, dict(self.session)
-        if ses["state"] == "ready":
-            self.lost(gen, ses["server"], ses["user"], "unreachable")
+            gen, state = self.generation, self.session["state"]
+        if state == "ready":
+            self.lost(gen, link.fault)
 
-    def ready(self, server, user):
-        self.set_session("ready", server, user)
+    def ready(self):
+        self.backoff = 2
+        self.set_session("ready")
         with self.lock:
             # Histories may have come before the monitors they belong to.
             for mid in self.monitors:
@@ -1141,12 +1193,6 @@ class App:
                 raise ApiError("noMonitor")
             return link, mid
 
-    @staticmethod
-    def check(answer):
-        if answer.get("ok") is not True:
-            raise ApiError("refused", s(answer.get("msg")))
-        return answer
-
     def c_configure(self, msg):
         with self.lock:
             self.options = {"notify": msg.get("notify") is not False,
@@ -1155,77 +1201,62 @@ class App:
         return {}
 
     def c_login(self, msg):
-        server = normalize_url(msg.get("server"))
-        user = s(msg.get("user"), 200).strip()
+        account = Account(normalize_url(msg.get("server")), s(msg.get("user"), 200).strip())
         password, code = msg.get("password"), s(msg.get("code"), 12).strip()
-        if user and (not isinstance(password, str) or not password):
+        if account.user and (not isinstance(password, str) or not password):
             raise ApiError("missing")
         with self.login_lock:
             with self.lock:
                 self.generation += 1
-                self.load_state(server)
-            self.set_session("connecting", server, user)
-            token = ""
+                self.account = account
+                self.load_state(account.server)
+            self.set_session("connecting")
             try:
-                link = self.open_link(server)
-                if user:
-                    answer = link.call("login", {"username": user, "password": password, "token": code})
-                    if answer.get("tokenRequired"):
-                        raise ApiError("needCode")
-                    if answer.get("ok") is not True:
-                        why = s(answer.get("msg"), 100)
-                        raise ApiError("badCode" if why == "authInvalidToken" else
-                                       "auth" if why == "authIncorrectCreds" else "refused", why)
-                    token = s(answer.get("token"), 4096)
-                    if not token:
-                        raise ApiError("refused")
-                    keyring_store(server, user, token)
-                elif not link.auto_login.is_set():
-                    raise ApiError("missing")
-                write_private(CONFIG_FILE, json.dumps({"server": server, "user": user}, indent=2) + "\n")
+                self.token = self.open_link().sign_in(account.user, password, code)
+                if self.token:
+                    keyring_store(*account, self.token)
+                write_private(CONFIG_FILE, json.dumps(account._asdict(), indent=2) + "\n")
             except ApiError as err:
                 with self.lock:
-                    old, self.link = self.link, None
-                if old:
-                    old.close()
-                self.set_session("loggedOut", server, user, err.code)
+                    link, self.link = self.link, None
+                if link:
+                    link.close()
+                self.set_session("loggedOut", err.code)
                 raise
-            self.token = token
-            self.backoff = 2
-            self.ready(server, user)
+            self.ready()
         return {}
 
     def c_logout(self, msg):
         with self.lock:
             self.generation += 1
-            ses = dict(self.session)
-            old, self.link = self.link, None
+            account, self.account = self.account, Account()
+            link, self.link = self.link, None
             self.token = ""
             self.reset_model()
             self.downs, self.ups = {}, {}
-        if old:
-            old.close()
-        if ses["user"]:
-            keyring_clear(ses["server"], ses["user"])
+        if link:
+            link.close()
+        if account.user:
+            keyring_clear(*account)
         try:
             os.unlink(CONFIG_FILE)
         except OSError:
             pass
-        self.set_session("loggedOut", "", "")
+        self.set_session("loggedOut")
         self.push(full=True)
         return {}
 
     def c_refresh(self, msg):
         """Ask again now, whatever the connection looked like."""
         with self.lock:
-            link, ses = self.link, dict(self.session)
-        if link and ses["state"] == "ready":
+            link, state = self.link, self.session["state"]
+        if link and state == "ready":
             try:
-                self.check(link.call("getMonitorList"))
+                link.refresh()
                 return {}
             except ApiError:
                 link.close()
-        if ses["state"] == "loggedOut":
+        if state == "loggedOut":
             raise ApiError("loggedOut")
         self.backoff = 2
         self.restore()
@@ -1234,11 +1265,8 @@ class App:
     def c_detail(self, msg):
         link, mid = self.need(msg)
         hours = 720 if msg.get("hours") == 720 else 24
-        now = int(time.time())
-        chart = self.check(link.call("getMonitorChartData", mid, hours)).get("data")
-        rows = self.check(link.call("monitorImportantHeartbeatListPaged", mid, 0, 60)).get("data")
-        return {"monitor": mid, "hours": hours, "chart": shrink_chart(chart, hours, now),
-                "outages": outages(rows if isinstance(rows, list) else [], now)[:12]}
+        data = link.detail(mid, hours)
+        return {"monitor": mid, "hours": hours, "chart": data["chart"], "outages": data["outages"][:12]}
 
     def c_mute(self, msg):
         with self.lock:
@@ -1261,7 +1289,7 @@ class App:
 
     def c_pause(self, msg):
         link, mid = self.need(msg)
-        self.check(link.call("pauseMonitor", mid))
+        link.switch(mid, False)
         with self.lock:
             for t in (self.muted, self.announced, self.downs, self.ups):
                 t.pop(mid, None)
@@ -1270,7 +1298,7 @@ class App:
 
     def c_resume(self, msg):
         link, mid = self.need(msg)
-        self.check(link.call("resumeMonitor", mid))
+        link.switch(mid, True)
         with self.lock:
             self.recheck.add(mid)
         self.push(mid)
@@ -1290,16 +1318,16 @@ class App:
         now = datetime.now(timezone.utc)
         end = now + timedelta(minutes=minutes)
         fmt = "%Y-%m-%d %H:%M:%S"
-        answer = self.check(link.call("addMaintenance", {
+        answer = link.do("addMaintenance", {
             "title": "%s (%d min)" % (name, minutes), "description": MAINTENANCE_MARK, "strategy": "single",
             "active": True, "intervalDay": 1, "cron": "", "durationMinutes": minutes, "timezoneOption": "UTC",
             "dateRange": [(now - timedelta(seconds=5)).strftime(fmt), end.strftime(fmt)],
-            "timeRange": [{"hours": 0, "minutes": 0}, {"hours": 0, "minutes": 0}], "weekdays": [], "daysOfMonth": []}))
+            "timeRange": [{"hours": 0, "minutes": 0}, {"hours": 0, "minutes": 0}], "weekdays": [], "daysOfMonth": []})
         window = monitor_id(answer.get("maintenanceID"))
         if window is None:
             raise ApiError("refused")
         try:
-            self.check(link.call("addMonitorMaintenance", window, [{"id": mid}]))
+            link.do("addMonitorMaintenance", window, [{"id": mid}])
         except ApiError:
             link.call("deleteMaintenance", window)
             raise
@@ -1323,7 +1351,7 @@ class App:
         with self.lock:
             known = self.maintenances.get(window)
         if known is not None and known.get("description") == MAINTENANCE_MARK:
-            self.check(link.call("deleteMaintenance", window))
+            link.do("deleteMaintenance", window)
         with self.lock:
             self.ours.pop(mid, None)
             if self.beats.get(mid) and self.beats[mid][-1]["status"] == MAINTENANCE:
